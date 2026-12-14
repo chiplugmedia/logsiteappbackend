@@ -15,7 +15,7 @@
  * 11. adminMail (System broadcast)
  */
 
-import nodemailer from 'nodemailer';
+import { getSmtpConfig, smtpTransport } from '@/lib/smtpSettings';
 import { getSiteInfo } from '@/lib/siteInfo';
 
 export interface EmailPayload {
@@ -61,14 +61,12 @@ export async function sendMail(payload: EmailPayload): Promise<{ success: boolea
     data.datetime = formatPhpDatetime();
   }
 
-  const smtpHost = process.env.SMTP_HOST || 'smtp.hostinger.com';
-  const smtpPort = parseInt(process.env.SMTP_PORT || '587', 10);
-  const smtpUser = process.env.SMTP_USER || 'support@emmmar.com';
-  const smtpPass = process.env.SMTP_PASS || '8R?EJ5JzQ$y';
-  const envFrom = (process.env.SMTP_FROM_NAME || '').trim();
-  const fromName = envFrom && !OLD_BRAND.test(envFrom) ? envFrom : siteName;
+  // Mail server: Admin → Settings → Email (falls back to SMTP_* in .env)
+  const smtp = await getSmtpConfig();
+  const configuredFrom = smtp.fromName.trim();
+  const fromName = configuredFrom && !OLD_BRAND.test(configuredFrom) ? configuredFrom : siteName;
   OLD_BRAND.lastIndex = 0;
-  const fromEmail = process.env.SMTP_FROM_EMAIL || smtpUser;
+  const fromEmail = smtp.fromEmail;
 
   // Support contact shown in every email: Admin → Settings → Customer Support 1 / 2
   const supportEmail = EMAIL_RE.test(site.tagline) ? site.tagline : process.env.SUPPORT_EMAIL || fromEmail;
@@ -84,19 +82,8 @@ export async function sendMail(payload: EmailPayload): Promise<{ success: boolea
 
   // 1. Try sending directly via Nodemailer SMTP
   try {
-    const isSecure = smtpPort === 465 || process.env.SMTP_SECURE === 'true';
-    const transporter = nodemailer.createTransport({
-      host: smtpHost,
-      port: smtpPort,
-      secure: isSecure,
-      auth: {
-        user: smtpUser,
-        pass: smtpPass,
-      },
-      tls: {
-        rejectUnauthorized: false
-      }
-    });
+    if (!smtp.host || !smtp.user || !smtp.pass) throw new Error('SMTP is not configured (Admin → Settings → Email)');
+    const transporter = smtpTransport(smtp);
 
     const info = await transporter.sendMail({
       from: `"${fromName}" <${fromEmail}>`,

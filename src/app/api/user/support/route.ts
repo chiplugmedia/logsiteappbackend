@@ -1,3 +1,4 @@
+import { getSmtpConfig } from '@/lib/smtpSettings';
 import { NextRequest } from 'next/server';
 import { requireAuth, successResponse, errorResponse } from '@/lib/session';
 import { createTicket, getTicket, listTicketsForUser, userTicketAction, TicketError } from '@/lib/support';
@@ -43,7 +44,7 @@ export async function POST(req: NextRequest) {
     const ticket = await createTicket({ userId, username }, body);
     // let the support inbox know (never blocks the user)
     sendMail({
-      to: process.env.SMTP_USER || 'support@emmmar.com',
+      to: (await getSmtpConfig()).fromEmail, // support inbox = Admin → Settings → Email
       recipientName: 'Support Team',
       subject: `New ticket ${ticket.ref}: ${ticket.subject}`,
       type: 'contact',

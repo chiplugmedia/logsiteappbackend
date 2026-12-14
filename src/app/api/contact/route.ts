@@ -1,3 +1,4 @@
+import { getSmtpConfig } from '@/lib/smtpSettings';
 import { NextRequest } from 'next/server';
 import { execute } from '@/lib/db';
 import { sendMail } from '@/lib/email';
@@ -24,7 +25,7 @@ export async function POST(req: NextRequest) {
 
     // Notify Support
     sendMail({
-      to: process.env.SMTP_USER || 'support@emmmar.com',
+      to: (await getSmtpConfig()).fromEmail, // support inbox = Admin → Settings → Email
       recipientName: 'Support Team',
       subject: `New Contact Inquiry: ${subject}`,
       type: 'contact',
