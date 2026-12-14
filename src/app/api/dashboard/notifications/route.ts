@@ -72,8 +72,8 @@ export async function GET(req: NextRequest) {
         // Account Registration Notification (Right from when the account was registered)
         userActivities.push({
           id: `act-reg-${user.id}`,
-          title: 'Welcome to Emmmar Motors',
-          message: `Welcome aboard, ${user.firstname || user.username}! Your Emmmar Motors account was successfully created. Fund your wallet to get started.`,
+          title: 'Welcome to Logtek',
+          message: `Welcome aboard, ${user.firstname || user.username}! Your Logtek account was successfully created. Fund your wallet to get started.`,
           date: regDate,
           type: 'registration',
           badge: 'Account Created'

@@ -35,7 +35,7 @@ export async function POST(req: NextRequest) {
     await sendMail({
       to: email,
       recipientName: user.firstname || 'Member',
-      subject: 'Password Reset Request - Emmmar Motors',
+      subject: 'Password Reset Request - Logtek',
       type: 'forgotPsw',
       data: { pswToken: token }
     });

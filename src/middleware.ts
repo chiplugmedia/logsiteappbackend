@@ -2,16 +2,16 @@ import { NextResponse } from 'next/server';
 import type { NextRequest } from 'next/server';
 
 /** The website (frontend) — set NEXT_PUBLIC_APP_URL in .env to change it */
-const FRONTEND_URL = (process.env.NEXT_PUBLIC_APP_URL || 'https://logtek.site').replace(/\/+$/, '');
+const FRONTEND_URL = (process.env.NEXT_PUBLIC_APP_URL || 'https://logtekstore.shop').replace(/\/+$/, '');
 /** This API's own address (same-origin calls from admin tools etc.) */
-const API_URL = (process.env.NEXT_PUBLIC_API_URL || 'https://app.logtek.site').replace(/\/+$/, '');
+const API_URL = (process.env.NEXT_PUBLIC_API_URL || 'https://app.logtekstore.shop').replace(/\/+$/, '');
 
 /** Only these sites may call the API from a browser with the user's login */
 const ALLOWED_ORIGINS = new Set([
   FRONTEND_URL,
-  'https://logtek.site',
-  'https://www.logtek.site',
-  'https://app.logtek.site',
+  'https://logtekstore.shop',
+  'https://www.logtekstore.shop',
+  'https://app.logtekstore.shop',
   API_URL,
   // local development
   'http://localhost:3000',

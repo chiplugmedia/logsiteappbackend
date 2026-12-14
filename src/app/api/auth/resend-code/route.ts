@@ -38,7 +38,7 @@ export async function POST(req: NextRequest) {
     await sendMail({
       to: email,
       recipientName: user.firstname || user.username,
-      subject: 'Verify Your Email Address - Emmmar Motors Company Limited',
+      subject: 'Verify Your Email Address - Logtek',
       type: 'emailVerify',
       data: { verifyToken: verificationCode }
     });

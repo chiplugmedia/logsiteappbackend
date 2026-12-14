@@ -80,7 +80,7 @@ export async function sendMail(payload: EmailPayload): Promise<{ success: boolea
   const html = renderEmailTemplate(type, recipientName, data, subject, brand).replace(OLD_BRAND, escHtml(siteName));
   const plainText = stripHtml(html);
 
-  // 1. Try sending directly via Nodemailer SMTP
+  // Send via SMTP (Admin → Settings → Email)
   try {
     if (!smtp.host || !smtp.user || !smtp.pass) throw new Error('SMTP is not configured (Admin → Settings → Email)');
     const transporter = smtpTransport(smtp);
@@ -97,43 +97,9 @@ export async function sendMail(payload: EmailPayload): Promise<{ success: boolea
     console.log(`[Email Dispatcher - Nodemailer] Sent '${type}' to ${to} (ID: ${info.messageId})`);
     return { success: true, messageId: info.messageId };
   } catch (smtpErr: any) {
-    console.warn(`[Email Dispatcher - SMTP Failed]: ${smtpErr.message}. Attempting PHP mailer bridge...`);
+    console.error(`[Email Dispatcher - SMTP Failed] '${type}' to ${to}: ${smtpErr.message}`);
+    return { success: false };
   }
-
-  // 2. Fallback: PHP Mailer Bridge on Hostinger (executes includes/sendmail.php directly)
-  try {
-    const bridgeUrl = process.env.PHP_MAILER_URL || 'https://app.emmmar.com/includes/api-mailer.php';
-    const cronSecret = process.env.CRON_SECRET || 'emmmar_cron_secret_token_998877';
-
-    const res = await fetch(bridgeUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${cronSecret}`
-      },
-      body: JSON.stringify({
-        secret: cronSecret,
-        to,
-        firstname: recipientName,
-        subject,
-        type,
-        message: data
-      })
-    });
-
-    if (res.ok) {
-      const bridgeData = await res.json();
-      console.log(`[Email Dispatcher - PHP Bridge] Dispatched '${type}' to ${to}`, bridgeData);
-      return { success: true, messageId: `php_${Date.now()}` };
-    } else {
-      const errText = await res.text();
-      console.error(`[Email Dispatcher - PHP Bridge Error]: ${res.status} ${errText}`);
-    }
-  } catch (bridgeErr: any) {
-    console.error(`[Email Dispatcher - PHP Bridge Exception]:`, bridgeErr.message);
-  }
-
-  return { success: false };
 }
 
 function stripHtml(html: string): string {
@@ -185,7 +151,7 @@ const C = {
 const FONT = `-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif`;
 const MONO = `'SFMono-Regular', Menlo, Consolas, 'Courier New', monospace`;
 
-const appUrl = () => (process.env.NEXT_PUBLIC_APP_URL || 'https://logtek.site').replace(/\/+$/, '');
+const appUrl = () => (process.env.NEXT_PUBLIC_APP_URL || 'https://logtekstore.shop').replace(/\/+$/, '');
 
 /** The uploaded dark-mode logo (Admin → Settings → Branding) when there is one, else the built-in Trendeve logo. */
 async function emailLogoUrl(siteName: string): Promise<string | null> {

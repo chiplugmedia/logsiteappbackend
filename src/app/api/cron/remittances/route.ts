@@ -14,11 +14,11 @@ async function handleRemittances(req: NextRequest) {
   // Check authorization: Bearer token header, ?key= query parameter, or admin/manager session
   const authHeader = req.headers.get('authorization');
   const keyParam = req.nextUrl.searchParams.get('key');
-  const cronSecret = process.env.CRON_SECRET || 'emmmar_cron_secret_token_998877';
+  const cronSecret = process.env.CRON_SECRET || '';
 
   let isAuthorized = false;
 
-  if (authHeader === `Bearer ${cronSecret}` || keyParam === cronSecret) {
+  if (cronSecret && (authHeader === `Bearer ${cronSecret}` || keyParam === cronSecret)) {
     isAuthorized = true;
   } else {
     const session = await getCurrentSession();

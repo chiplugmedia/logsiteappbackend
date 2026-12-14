@@ -31,9 +31,9 @@ async function runTests() {
   const conn = await mysql.createConnection({
     host: process.env.DB_HOST || 'localhost',
     port: parseInt(process.env.DB_PORT || '3306'),
-    user: process.env.DB_USER || 'chiplug_emmarmotors',
-    password: process.env.DB_PASSWORD || 'chiplug_emmarmotors',
-    database: process.env.DB_NAME || 'chiplug_emmarmotors'
+    user: process.env.DB_USER,
+    password: process.env.DB_PASSWORD,
+    database: process.env.DB_NAME
   });
 
   // 1. Test database tables exist
@@ -45,7 +45,7 @@ async function runTests() {
 
   // 2. Test registration challenge generation & storage
   const regOptions = await generateRegistrationOptions({
-    rpName: 'Emmmar Motors Test',
+    rpName: 'Logtek Test',
     rpID: 'localhost',
     userID: Uint8Array.from(Buffer.from('999999')),
     userName: 'biometric_test_user',

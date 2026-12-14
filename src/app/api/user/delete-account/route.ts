@@ -63,7 +63,7 @@ export async function POST(req: NextRequest) {
 
     return successResponse(
       { deleted: true, username },
-      'Your Emmmar Motors account has been successfully deleted and restricted.'
+      'Your Logtek account has been successfully deleted and restricted.'
     );
   } catch (err: any) {
     console.error('[Delete Account Error]:', err);

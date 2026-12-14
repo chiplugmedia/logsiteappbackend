@@ -11,9 +11,16 @@ import {
   DbSessionRecord,
 } from './session-store';
 
-export const COOKIE_NAME = 'emmmar_session';
-/** Shared by the site (logtek.site) and the API (app.logtek.site) so both see the login cookie */
-const COOKIE_DOMAIN = process.env.COOKIE_DOMAIN || '.logtek.site';
+export const COOKIE_NAME = 'logtek_session';
+/** Shared by the site (logtekstore.shop) and the API (app.logtekstore.shop) so both see the login cookie */
+const COOKIE_DOMAIN = process.env.COOKIE_DOMAIN || '.logtekstore.shop';
+
+/** Signing key for login tokens. JWT_SECRET must be set in .env: there is no built-in fallback. */
+function jwtKey(): Uint8Array {
+  const secret = process.env.JWT_SECRET;
+  if (!secret) throw new Error('JWT_SECRET is not set in .env');
+  return new TextEncoder().encode(secret);
+}
 
 export interface UserSession {
   userId: number;
@@ -109,7 +116,7 @@ export function getRandAlphanumeric(length: number = 20): string {
  * Creates signed JWT session token matching maximum lifetime policy
  */
 export async function createSessionToken(payload: UserSession): Promise<string> {
-  const secretKey = new TextEncoder().encode(process.env.JWT_SECRET || 'super_secret_jwt_emmmar_motors_key_2026_xyz!@#');
+  const secretKey = jwtKey();
   const config = getSessionTimeoutConfig(payload.role);
 
   // Set JWT expiration to the maximum session lifetime (e.g. 12 hours for admin, 7 days for user)
@@ -127,7 +134,7 @@ export async function createSessionToken(payload: UserSession): Promise<string> 
  */
 export async function verifySessionToken(token: string): Promise<UserSession | null> {
   try {
-    const secretKey = new TextEncoder().encode(process.env.JWT_SECRET || 'super_secret_jwt_emmmar_motors_key_2026_xyz!@#');
+    const secretKey = jwtKey();
     const { payload } = await jwtVerify(token, secretKey);
     return payload as unknown as UserSession;
   } catch {

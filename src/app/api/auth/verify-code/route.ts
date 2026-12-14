@@ -61,7 +61,7 @@ export async function POST(req: NextRequest) {
       sendMail({
         to: targetEmail,
         recipientName: user.firstname || user.username,
-        subject: 'Welcome to Emmmar Motors!',
+        subject: 'Welcome to Logtek!',
         type: 'welcomeMail',
         data: { username: user.username }
       }).catch(() => {});

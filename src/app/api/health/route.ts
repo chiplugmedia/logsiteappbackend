@@ -34,7 +34,7 @@ export async function GET() {
         connected: dbStatus === 'connected',
         host: process.env.DB_HOST || '127.0.0.1',
         port: Number(process.env.DB_PORT) || 3306,
-        database: process.env.DB_NAME || 'emmmarmotors_staging',
+        database: process.env.DB_NAME || 'logtek',
         latencyMs: dbLatencyMs,
         error: dbError
       },

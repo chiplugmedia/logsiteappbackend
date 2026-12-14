@@ -78,7 +78,7 @@ export async function POST(req: NextRequest) {
     }
 
     // 4. Dispatch Email with exact PHP template & subject
-    const subject = 'Verify your Transaction Pin - Emmmar Motors';
+    const subject = 'Verify your Transaction Pin - Logtek';
     try {
       await sendMail({
         to: user.email,

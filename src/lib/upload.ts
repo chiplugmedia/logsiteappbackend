@@ -59,7 +59,7 @@ export async function saveBase64File(
   const targetDirs = [
     // 1. Next.js public directory (servable via Next.js at /dashboard/assets/img/...)
     path.join(process.cwd(), 'public', 'dashboard', 'assets', 'img', targetFolder),
-    // 2. Relative to backend directory (c:\Users\PC\Desktop\emmmarapp\dashboard\assets\img\...)
+    // 2. Relative to backend directory (c:\Users\PC\Desktop\logtek\dashboard\assets\img\...)
     path.join(process.cwd(), '..', 'dashboard', 'assets', 'img', targetFolder),
     // 3. Hostinger public_html structure
     path.join(process.cwd(), '..', 'public_html', 'dashboard', 'assets', 'img', targetFolder),

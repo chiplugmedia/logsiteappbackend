@@ -34,7 +34,7 @@ export async function GET() {
         phone: ''
       },
       settings: settings || {
-        sitename: 'Emmmar Motors',
+        sitename: 'Logtek',
         sitedesc: '',
         sitetag: '',
         flwsecretkey: '',

@@ -18,7 +18,7 @@ export interface PasskeyRecord {
  * Resolves RP Name, RP ID, and expected origin dynamically from request headers or environment.
  */
 export function getWebAuthnConfig(req: NextRequest) {
-  const rpName = process.env.WEBAUTHN_RP_NAME || 'Emmmar Motors';
+  const rpName = process.env.WEBAUTHN_RP_NAME || 'Logtek';
   
   // 1. Determine origin
   const originHeader = req.headers.get('origin');
@@ -47,7 +47,7 @@ export function getWebAuthnConfig(req: NextRequest) {
   if (!rpID) {
     try {
       const parsedUrl = new URL(expectedOrigin);
-      rpID = parsedUrl.hostname; // e.g., "localhost" or "emmmarmotors.com"
+      rpID = parsedUrl.hostname; // e.g., "localhost" or "logtekstore.shop"
     } catch {
       rpID = 'localhost';
     }

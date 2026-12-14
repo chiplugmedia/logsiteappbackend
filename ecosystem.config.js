@@ -1,7 +1,7 @@
 module.exports = {
   apps: [
     {
-      name: 'emmmarmotors-api',
+      name: 'logtek-api',
       script: 'node_modules/next/dist/bin/next',
       args: 'start -p 3001',
       cwd: './',

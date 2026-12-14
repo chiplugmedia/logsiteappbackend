@@ -15,6 +15,11 @@ const colors = {
   bold: '\x1b[1m'
 };
 
+function jwtSecret() {
+  if (!process.env.JWT_SECRET) throw new Error('Set JWT_SECRET (same value as the server .env) before running the tests');
+  return process.env.JWT_SECRET;
+}
+
 function pass(name) {
   console.log(`${colors.green}  ✓ PASS:${colors.reset} ${name}`);
 }
@@ -48,7 +53,7 @@ function assert(condition, message) {
 
 async function runAllTests() {
   console.log(`\n${colors.bold}${colors.cyan}====================================================${colors.reset}`);
-  console.log(`${colors.bold}${colors.cyan}  EMMMAR MOTORS - NEXT.JS BACKEND STAGING TEST SUITE ${colors.reset}`);
+  console.log(`${colors.bold}${colors.cyan}  LOGTEK - NEXT.JS BACKEND STAGING TEST SUITE ${colors.reset}`);
   console.log(`${colors.bold}${colors.cyan}====================================================${colors.reset}\n`);
 
   // Load environment variables
@@ -75,7 +80,7 @@ async function runAllTests() {
     port: parseInt(process.env.DB_PORT || '3306'),
     user: process.env.DB_USER || 'root',
     password: process.env.DB_PASSWORD || '',
-    database: process.env.DB_NAME || 'emmmarmotors_staging'
+    database: process.env.DB_NAME || 'logtek'
   };
 
   let db;
@@ -125,7 +130,7 @@ async function runAllTests() {
   // SECTION 2: AUTH & SECURITY UTILITIES
   console.log(`\n${colors.bold}--- [2] Password Hashes & Auth Security ---${colors.reset}`);
 
-  const testPass = 'EmmmarSecret2026!';
+  const testPass = 'LogtekTest2026!';
   const sha1Pass = crypto.createHash('sha1').update(testPass).digest('hex');
   const legacyHash = await bcrypt.hash(sha1Pass, 10);
 
@@ -139,11 +144,11 @@ async function runAllTests() {
   });
 
   await test('JWT session token generation and verification', async () => {
-    const secret = new TextEncoder().encode(process.env.JWT_SECRET || 'super_secret_jwt_emmmar_motors_key_2026_xyz!@#');
+    const secret = new TextEncoder().encode(jwtSecret());
     const userPayload = {
       id: 101,
       username: 'test_admin',
-      email: 'admin@emmmar.com',
+      email: 'admin@logtekstore.shop',
       role: 'admin'
     };
 
@@ -227,7 +232,7 @@ async function runAllTests() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         name: 'Automated Test User',
-        email: 'test@emmmar.com',
+        email: 'test@logtekstore.shop',
         phone: '08012345678',
         subject: 'Migration Verification',
         message: 'This is a test message to verify the contact API against staging DB.'
@@ -270,7 +275,7 @@ async function runAllTests() {
 
   await test('GET /api/admin/stats - Blocks unauthorized non-admin user requests (RBAC guard)', async () => {
     // Generate a regular 'user' JWT token
-    const secret = new TextEncoder().encode(process.env.JWT_SECRET || 'super_secret_jwt_emmmar_motors_key_2026_xyz!@#');
+    const secret = new TextEncoder().encode(jwtSecret());
     const userToken = await new jose.SignJWT({
       id: 999,
       username: 'standard_user',
@@ -283,14 +288,14 @@ async function runAllTests() {
 
     const res = await fetch(`${baseUrl}/api/admin/stats`, {
       headers: {
-        Cookie: `emmmar_session=${userToken}`
+        Cookie: `logtek_session=${userToken}`
       }
     });
     assert(res.status === 403, `Expected HTTP 403 Forbidden for non-admin user, got ${res.status}`);
   });
 
   await test('GET /api/admin/stats - Grants access to admin token and returns live dashboard aggregates', async () => {
-    const secret = new TextEncoder().encode(process.env.JWT_SECRET || 'super_secret_jwt_emmmar_motors_key_2026_xyz!@#');
+    const secret = new TextEncoder().encode(jwtSecret());
     const adminToken = await new jose.SignJWT({
       id: 1,
       username: 'admin',
@@ -303,7 +308,7 @@ async function runAllTests() {
 
     const res = await fetch(`${baseUrl}/api/admin/stats`, {
       headers: {
-        Cookie: `emmmar_session=${adminToken}`
+        Cookie: `logtek_session=${adminToken}`
       }
     });
     assert(res.status === 200, `Expected HTTP 200 for admin, got ${res.status}`);
@@ -316,7 +321,7 @@ async function runAllTests() {
   });
 
   await test('GET /api/manager/stats - Grants access to manager role and returns fleet metrics', async () => {
-    const secret = new TextEncoder().encode(process.env.JWT_SECRET || 'super_secret_jwt_emmmar_motors_key_2026_xyz!@#');
+    const secret = new TextEncoder().encode(jwtSecret());
     const managerToken = await new jose.SignJWT({
       id: 2,
       username: 'manager_user',
@@ -329,7 +334,7 @@ async function runAllTests() {
 
     const res = await fetch(`${baseUrl}/api/manager/stats`, {
       headers: {
-        Cookie: `emmmar_session=${managerToken}`
+        Cookie: `logtek_session=${managerToken}`
       }
     });
     assert(res.status === 200, `Expected HTTP 200 for manager, got ${res.status}`);
@@ -357,7 +362,7 @@ async function runAllTests() {
   });
 
   await test('GET /api/cron/remittances - Executes daily driver remittance audit when authenticated', async () => {
-    const cronSecret = process.env.CRON_SECRET || 'emmmar_cron_secret_token_998877';
+    const cronSecret = process.env.CRON_SECRET || '';
     const res = await fetch(`${baseUrl}/api/cron/remittances?key=${cronSecret}`);
     assert(res.status === 200, `Expected HTTP 200 for authenticated cron, got ${res.status}`);
     const json = await res.json();
@@ -368,7 +373,7 @@ async function runAllTests() {
   // SECTION 6: EXTENDED ENDPOINT COVERAGE (USER, ADMIN, MANAGER, WALLET, VTU)
   console.log(`\n${colors.bold}--- [6] Extended API Route Verification (User, Admin, Manager, Wallet) ---${colors.reset}`);
 
-  const secret = new TextEncoder().encode(process.env.JWT_SECRET || 'super_secret_jwt_emmmar_motors_key_2026_xyz!@#');
+  const secret = new TextEncoder().encode(jwtSecret());
   const userToken = await new jose.SignJWT({ id: 101, username: 'chiplugmedia', role: 'user' })
     .setProtectedHeader({ alg: 'HS256' })
     .setIssuedAt()
@@ -387,9 +392,9 @@ async function runAllTests() {
     .setExpirationTime('1h')
     .sign(secret);
 
-  const userHeaders = { Cookie: `emmmar_session=${userToken}` };
-  const adminHeaders = { Cookie: `emmmar_session=${adminToken}` };
-  const managerHeaders = { Cookie: `emmmar_session=${managerToken}` };
+  const userHeaders = { Cookie: `logtek_session=${userToken}` };
+  const adminHeaders = { Cookie: `logtek_session=${adminToken}` };
+  const managerHeaders = { Cookie: `logtek_session=${managerToken}` };
 
   await test('GET /api/user/profile - Returns authenticated user profile', async () => {
     const res = await fetch(`${baseUrl}/api/user/profile`, { headers: userHeaders });
@@ -569,7 +574,7 @@ async function runAllTests() {
     });
     assert(res.status === 200, `Expected 200, got ${res.status}`);
     const cookieHeader = res.headers.get('set-cookie');
-    assert(cookieHeader && cookieHeader.includes('emmmar_session='), 'Must set cleared cookie header');
+    assert(cookieHeader && cookieHeader.includes('logtek_session='), 'Must set cleared cookie header');
   });
 
   if (db) await db.end();

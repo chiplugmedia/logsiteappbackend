@@ -51,7 +51,7 @@ export default function BackendStatusPage() {
           connected: false,
           host: '127.0.0.1',
           port: 3306,
-          database: 'emmmarmotors_staging',
+          database: 'logtek',
           latencyMs: 0,
           error: err.message || 'Network unreachable'
         },
@@ -107,7 +107,7 @@ export default function BackendStatusPage() {
             </div>
             <div>
               <div style={styles.brandTitleRow}>
-                <h1 style={styles.brandTitle}>EMMMAR MOTORS</h1>
+                <h1 style={styles.brandTitle}>LOGTEK</h1>
                 <span style={styles.apiPill}>API BACKEND</span>
               </div>
               <p style={styles.brandSubtitle}>
@@ -340,7 +340,7 @@ export default function BackendStatusPage() {
 
         {/* Footer */}
         <footer style={styles.footer}>
-          <span>Emmmar Motors Microservices Platform</span>
+          <span>Logtek Microservices Platform</span>
           <span>•</span>
           <span>Security Hardened with WebAuthn &amp; AES Session JWT</span>
           <span>•</span>

@@ -5,7 +5,7 @@ import { requireAuth, successResponse, errorResponse } from '@/lib/session';
 import { BachsError, BACHS_MIN_NGN, createDepositCheckout, getBachsConfig, type BachsMethod } from '@/lib/bachs';
 
 /** Where the customer returns after paying — always our own site (never taken from the request body) */
-const siteUrl = () => (process.env.NEXT_PUBLIC_APP_URL || 'https://logtek.site').replace(/\/+$/, '');
+const siteUrl = () => (process.env.NEXT_PUBLIC_APP_URL || 'https://logtekstore.shop').replace(/\/+$/, '');
 
 /** GET /api/wallet/deposit/initialize — is online payment on, and which methods (no secrets) */
 export async function GET(req: NextRequest) {

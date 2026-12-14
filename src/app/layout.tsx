@@ -2,8 +2,8 @@ import type { Metadata } from 'next';
 import React from 'react';
 
 export const metadata: Metadata = {
-  title: 'Emmmar Motors API | Server Status & Connection Frame',
-  description: 'Live real-time backend and database connection status monitor for Emmmar Motors.',
+  title: 'Logtek API | Server Status & Connection Frame',
+  description: 'Live real-time backend and database connection status monitor for Logtek.',
   icons: {
     icon: 'data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>⚡</text></svg>'
   }

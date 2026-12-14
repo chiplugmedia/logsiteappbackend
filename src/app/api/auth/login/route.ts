@@ -94,7 +94,7 @@ export async function POST(req: NextRequest) {
       await sendMail({
         to: user.email,
         recipientName: user.firstname || user.username,
-        subject: 'Verify Your Email Address - Emmmar Motors Company Limited',
+        subject: 'Verify Your Email Address - Logtek',
         type: 'emailVerify',
         data: { verifyToken: verificationCode }
       });
@@ -140,7 +140,7 @@ export async function POST(req: NextRequest) {
       await sendMail({
         to: user.email,
         recipientName: user.firstname || user.username,
-        subject: 'Login Notification - Emmmar Motors',
+        subject: 'Login Notification - Logtek',
         type: 'loginNotify',
         data: {
           ip,

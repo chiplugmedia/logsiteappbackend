@@ -107,7 +107,7 @@ export async function POST(req: NextRequest) {
       await sendMail({
         to: user.email,
         recipientName: user.firstname || user.username,
-        subject: 'Login Notification - Emmmar Motors',
+        subject: 'Login Notification - Logtek',
         type: 'loginNotify',
         data: {
           ip,
