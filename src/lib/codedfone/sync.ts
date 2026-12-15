@@ -1,6 +1,7 @@
 import { getDbPool, query, queryRow, execute } from '@/lib/db';
 import { ensureCodedfoneTables } from './schema';
 import { numbersApi, logsApi, smmApi, CfProduct, CfLogProduct, CfSmmService } from './client';
+import { svcApi, isSvcSku, SVC_PREFIX } from './svc';
 
 export interface CfSettings {
   numbers_api_key: string;
@@ -10,6 +11,10 @@ export interface CfSettings {
   logs_markup: number;
   /** Sujan product field that holds the price (e.g. "price" or "pricing.amount"); '' = detect */
   logs_price_field: string;
+  /** ShopViaClone22 (second Buy Accounts supplier) */
+  svc_api_key: string;
+  /** naira per 1 unit of ShopViaClone22's price currency; 0 = not set (its products are not synced) */
+  svc_rate: number;
   smm_markup: number;
   auto_sync: boolean;
   sync_interval_minutes: number;
@@ -41,6 +46,8 @@ export async function getCfSettings(): Promise<CfSettings> {
     numbers_markup: Number(row?.numbers_markup ?? 20),
     logs_markup: Number(row?.logs_markup ?? 5),
     logs_price_field: String(row?.logs_price_field || ''),
+    svc_api_key: row?.svc_api_key || process.env.SVC_API_KEY || '',
+    svc_rate: Number(row?.svc_rate ?? 0) || 0,
     smm_markup: Number(row?.smm_markup ?? 20),
     auto_sync: Number(row?.auto_sync ?? 1) === 1,
     sync_interval_minutes: Number(row?.sync_interval_minutes ?? 60),
@@ -49,7 +56,22 @@ export async function getCfSettings(): Promise<CfSettings> {
 }
 
 export function keyFor(settings: CfSettings, product: CfProduct): string {
-  return product === 'numbers' ? settings.numbers_api_key : product === 'logs' ? settings.logs_api_key : settings.smm_api_key;
+  if (product === 'logs') return settings.logs_api_key || settings.svc_api_key;
+  return product === 'numbers' ? settings.numbers_api_key : settings.smm_api_key;
+}
+
+/** Buy Accounts has two suppliers: Sujan ("sd-…") and ShopViaClone22 ("svc-…"). Pick by the product's sku. */
+export interface LogsSupplier {
+  name: string;
+  key: string;
+  getStock(key: string, sku: string): Promise<number>;
+  buyLogs(key: string, sku: string, quantity: number): Promise<{ order: { order_id: string; charge?: number; status: string; credentials: string[] } }>;
+  getOrder(key: string, orderId: string): Promise<{ order: { order_id: string; charge?: number; status: string; credentials: string[] } }>;
+}
+export function logsSupplierFor(settings: CfSettings, sku: string): LogsSupplier {
+  return isSvcSku(sku)
+    ? { name: 'ShopViaClone22', key: settings.svc_api_key, getStock: svcApi.getStock, buyLogs: svcApi.buyLogs, getOrder: svcApi.getOrder }
+    : { name: 'Sujan', key: settings.logs_api_key, getStock: logsApi.getStock, buyLogs: logsApi.buyLogs as any, getOrder: logsApi.getOrder as any };
 }
 
 export const sellPrice = (cost: number, markupPct: number) => Math.ceil(cost * (1 + markupPct / 100));
@@ -254,7 +276,36 @@ export function isUsNumberProduct(category: string, name: string): boolean {
 
 async function syncLogs(settings: CfSettings) {
   const now = mysqlNow();
-  const all = await fetchAllLogProducts(settings.logs_api_key, settings.logs_price_field);
+  // Each supplier is fetched on its own: one failing doesn't hide the other's products
+  const all: CfLogProduct[] = [];
+  const synced: string[] = []; // sku prefixes refreshed in this run
+  const notes: string[] = [];
+  const errors: string[] = [];
+  if (settings.logs_api_key) {
+    try {
+      const sujan = await fetchAllLogProducts(settings.logs_api_key, settings.logs_price_field);
+      all.push(...sujan);
+      synced.push('sd-');
+      notes.push(`Sujan ${sujan.length}`);
+    } catch (e: any) {
+      errors.push(`Sujan: ${e?.message || e}`);
+    }
+  }
+  if (settings.svc_api_key && settings.svc_rate > 0) {
+    try {
+      const svc = await svcApi.getProducts(settings.svc_api_key);
+      // supplier prices are in its own currency: convert to naira before the markup
+      for (const p of svc) p.price = p.price > 0 ? Math.round(p.price * settings.svc_rate * 100) / 100 : 0;
+      all.push(...svc);
+      synced.push(SVC_PREFIX);
+      notes.push(`ShopViaClone22 ${svc.length}`);
+    } catch (e: any) {
+      errors.push(`ShopViaClone22: ${e?.message || e}`);
+    }
+  } else if (settings.svc_api_key) {
+    notes.push('ShopViaClone22 skipped: set its naira rate first');
+  }
+  if (!synced.length && errors.length) throw new Error(errors.join(' | '));
   const products = all.filter((p) => !isUsNumberProduct(p?.category || '', p?.name || ''));
   const excluded = all.length - products.length;
   if (excluded) {
@@ -293,10 +344,24 @@ async function syncLogs(settings: CfSettings) {
     ['category', 'name', 'description', 'icon_url', 'cost', 'price', 'stock', 'in_stock', 'min_qty', 'max_qty', 'is_available', 'synced_at'],
     rows
   );
-  const gone = await execute(
-    'UPDATE cf_log_products SET is_available = 0 WHERE is_available = 1 AND (synced_at IS NULL OR synced_at <> ?)',
-    [now]
-  );
+  // Hide products a refreshed supplier no longer lists, and every product of a supplier whose key was removed.
+  // A supplier that failed this time keeps its products as they were.
+  let goneRows = 0;
+  for (const prefix of synced) {
+    const g = await execute(
+      'UPDATE cf_log_products SET is_available = 0 WHERE is_available = 1 AND sku LIKE ? AND (synced_at IS NULL OR synced_at <> ?)',
+      [`${prefix}%`, now]
+    );
+    goneRows += g.affectedRows;
+  }
+  const off: string[] = [];
+  if (!settings.logs_api_key) off.push("sku NOT LIKE 'svc-%'");
+  if (!settings.svc_api_key) off.push("sku LIKE 'svc-%'");
+  for (const cond of off) {
+    const g = await execute(`UPDATE cf_log_products SET is_available = 0 WHERE is_available = 1 AND ${cond}`);
+    goneRows += g.affectedRows;
+  }
+  const gone = { affectedRows: goneRows };
   return {
     added,
     updated,
@@ -307,7 +372,8 @@ async function syncLogs(settings: CfSettings) {
       const noPrice = products.filter((p) => !(Number(p.price) > 0));
       if (noPrice.length) console.warn('[Sync logs] no price for', noPrice.length, 'products; e.g.', noPrice[0].sku, noPrice[0].priceDebug);
       return (
-        `${rows.length} products, sell price = Sujan cost + ${settings.logs_markup}%` +
+        `${rows.length} products (${notes.join(', ')}), sell price = cost + ${settings.logs_markup}%` +
+        (errors.length ? `. Failed: ${errors.join(' | ')}` : '') +
         (excluded ? `, ${excluded} US eSIM excluded` : '') +
         (noPrice.length ? `. ${noPrice.length} had no readable Sujan price (e.g. ${noPrice[0].priceDebug || noPrice[0].sku})` : '')
       );
@@ -429,7 +495,7 @@ export async function runCodedfoneSync(
 export async function runCodedfoneAutoSyncIfDue(): Promise<{ ran: boolean; reason?: string; results?: SyncResult[] }> {
   const s = await getCfSettings();
   if (!s.auto_sync) return { ran: false, reason: 'auto-sync disabled' };
-  if (!s.numbers_api_key && !s.logs_api_key && !s.smm_api_key) return { ran: false, reason: 'no API keys' };
+  if (!s.numbers_api_key && !s.logs_api_key && !s.svc_api_key && !s.smm_api_key) return { ran: false, reason: 'no API keys' };
   const interval = Math.max(5, s.sync_interval_minutes) * 60_000;
   if (s.last_sync_at && Date.now() - new Date(s.last_sync_at).getTime() < interval) {
     return { ran: false, reason: 'not due yet' };

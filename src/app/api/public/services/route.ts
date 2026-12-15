@@ -23,7 +23,7 @@ export async function GET(req: NextRequest) {
     const settings = await getCfSettings();
 
     if (type === 'accounts') {
-      if (!settings.logs_api_key) return successResponse({ connected: false, items: [] });
+      if (!settings.logs_api_key && !settings.svc_api_key) return successResponse({ connected: false, items: [] });
       // same shape the dashboard's Buy Account uses, so the public cards look identical
       const items = await accountProducts();
       return successResponse({ connected: true, items });

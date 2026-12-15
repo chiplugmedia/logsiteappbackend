@@ -131,6 +131,8 @@ export const CODEDFONE_TABLES: string[] = [
 export const CODEDFONE_ALTERS: string[] = [
   "ALTER TABLE `cf_log_products` ADD COLUMN `icon_url` VARCHAR(500) NULL AFTER `description`",
   "ALTER TABLE `cf_settings` ADD COLUMN `logs_price_field` VARCHAR(80) NULL AFTER `logs_markup`",
+  "ALTER TABLE `cf_settings` ADD COLUMN `svc_api_key` VARCHAR(255) NULL AFTER `logs_price_field`",
+  "ALTER TABLE `cf_settings` ADD COLUMN `svc_rate` DECIMAL(14,4) NOT NULL DEFAULT 0 AFTER `svc_api_key`",
   "ALTER TABLE `cf_orders` ADD COLUMN `refund_amount` DECIMAL(14,2) NOT NULL DEFAULT 0 AFTER `refunded`",
   "ALTER TABLE `cf_orders` ADD COLUMN `start_count` INT NULL AFTER `credentials`",
   "ALTER TABLE `cf_orders` ADD COLUMN `remains` INT NULL AFTER `start_count`",

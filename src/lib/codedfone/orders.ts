@@ -2,8 +2,8 @@ import { randomUUID } from 'crypto';
 import type { PoolConnection } from 'mysql2/promise';
 import { query, queryRow, execute, withTransaction } from '@/lib/db';
 import { ensureCodedfoneTables } from './schema';
-import { getCfSettings, keyFor } from './sync';
-import { numbersApi, logsApi, smmApi, CodedfoneError } from './client';
+import { getCfSettings, keyFor, logsSupplierFor } from './sync';
+import { numbersApi, smmApi, CodedfoneError } from './client';
 import { awardReferralCommission, reverseReferralCommission } from '@/lib/referrals';
 import { ALL_ORDERS, ensureAllOrderTables } from '@/lib/allOrders';
 
@@ -249,17 +249,23 @@ export async function placeOrder(username: string, input: PlaceOrderInput) {
   await ensureCodedfoneTables();
   const settings = await getCfSettings();
   const product = input.product;
-  const providerKey = keyFor(settings, product === 'number' ? 'numbers' : product === 'log' ? 'logs' : 'smm');
+  let providerKey = keyFor(settings, product === 'number' ? 'numbers' : product === 'log' ? 'logs' : 'smm');
   if (!providerKey) throw new ShopError('This service is not available yet.', 503);
 
   const q = await quote(input);
+  // Buy Accounts: Sujan or ShopViaClone22, by the product's sku
+  const supplier = logsSupplierFor(settings, q.sku);
+  if (product === 'log') {
+    providerKey = supplier.key;
+    if (!providerKey) throw new ShopError('This account is not available right now.', 503);
+  }
   const requestId = randomUUID();
 
   // Buy Accounts: confirm live stock with the provider before charging the wallet
   if (product === 'log') {
     let live = -1;
     try {
-      live = await logsApi.getStock(providerKey, q.sku);
+      live = await supplier.getStock(providerKey, q.sku);
     } catch {
       /* stock check is best-effort; the order call itself still rejects sold-out items */
     }
@@ -300,7 +306,7 @@ export async function placeOrder(username: string, input: PlaceOrderInput) {
       );
     } else if (product === 'log') {
       // Sujan Department delivers the credentials in the order response itself
-      const r = await logsApi.buyLogs(providerKey, q.sku, q.quantity);
+      const r = await supplier.buyLogs(providerKey, q.sku, q.quantity);
       const o = r.order;
       if (o.credentials.length) {
         await execute(
@@ -412,7 +418,8 @@ async function refreshOrderStatus(orderId: number, force = false): Promise<void>
   if (o.product === 'log') {
     let r;
     try {
-      r = await logsApi.getOrder(settings.logs_api_key, o.provider_order_id);
+      const sup = logsSupplierFor(settings, o.sku);
+      r = await sup.getOrder(sup.key, o.provider_order_id);
     } catch (e: any) {
       // No order-lookup endpoint on this provider: hand undelivered orders to an admin instead of polling forever
       if (e instanceof CodedfoneError && (e.code === 'BAD_SKU' || e.code === 'ERROR')) {

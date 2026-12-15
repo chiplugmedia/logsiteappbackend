@@ -4,12 +4,18 @@ import { requireAuth, successResponse, errorResponse } from '@/lib/session';
 import { ensureCodedfoneTables } from '@/lib/codedfone/schema';
 import { getCfSettings, keyFor, repriceAll, runCodedfoneSync, isSyncRunning } from '@/lib/codedfone/sync';
 import { numbersApi, logsApi, smmApi, CfProduct } from '@/lib/codedfone/client';
+import { svcApi } from '@/lib/codedfone/svc';
 import { adminResolveOrder, refreshOrder, ShopError } from '@/lib/codedfone/orders';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 300;
 
 const PRODUCTS: CfProduct[] = ['numbers', 'logs', 'smm'];
+/** keys the admin can reveal / remove: the three products plus ShopViaClone22 (second Buy Accounts supplier) */
+const KEY_OWNERS = [...PRODUCTS, 'svc'] as const;
+type KeyOwner = (typeof KEY_OWNERS)[number];
+const rawKey = (s: Awaited<ReturnType<typeof getCfSettings>>, p: KeyOwner) =>
+  p === 'svc' ? s.svc_api_key : p === 'logs' ? s.logs_api_key : keyFor(s, p);
 const mask = (k: string) => (k ? `••••${k.slice(-4)}` : '');
 
 /** GET — settings (keys masked), catalog counts, recent sync logs */
@@ -39,6 +45,8 @@ export async function GET() {
         numbers_markup: s.numbers_markup,
         logs_markup: s.logs_markup,
         logs_price_field: s.logs_price_field,
+        svc_api_key: mask(s.svc_api_key),
+        svc_rate: s.svc_rate,
         smm_markup: s.smm_markup,
         auto_sync: s.auto_sync,
         sync_interval_minutes: s.sync_interval_minutes,
@@ -107,6 +115,20 @@ export async function POST(req: NextRequest) {
         sets.push('logs_price_field = ?');
         params.push(f || null);
       }
+      // ShopViaClone22: its key, and how many naira one unit of its price is worth
+      const svcKey = typeof body.svc_api_key === 'string' ? body.svc_api_key.trim() : '';
+      const newSvcKey = !!svcKey && !svcKey.includes('•');
+      if (newSvcKey) {
+        if (!/^[A-Za-z0-9_\-]{8,200}$/.test(svcKey)) return errorResponse('That ShopViaClone22 API key does not look right.', 400);
+        sets.push('svc_api_key = ?');
+        params.push(svcKey);
+      }
+      if (body.svc_rate !== undefined && body.svc_rate !== '' && body.svc_rate !== null) {
+        const r = Number(body.svc_rate);
+        if (!Number.isFinite(r) || r < 0 || r > 1_000_000) return errorResponse('Enter a valid naira rate for ShopViaClone22.', 400);
+        sets.push('svc_rate = ?');
+        params.push(r);
+      }
       if (body.auto_sync !== undefined) {
         sets.push('auto_sync = ?');
         params.push(body.auto_sync ? 1 : 0);
@@ -121,6 +143,20 @@ export async function POST(req: NextRequest) {
       await execute(`UPDATE cf_settings SET ${sets.join(', ')} WHERE id = 1`, params);
       const saved = await getCfSettings();
       await repriceAll(saved);
+
+      if (newSvcKey) {
+        try {
+          const balance = await svcApi.getBalance(saved.svc_api_key);
+          return successResponse(
+            { keyCheck: { ok: true, balance } },
+            `Saved. ShopViaClone22 key connected, balance ${balance.toLocaleString('en-US', { maximumFractionDigits: 2 })} (their currency).` +
+              (saved.svc_rate > 0 ? ' Run a sync for Accounts to load products.' : ' Set the naira rate, then sync Accounts.')
+          );
+        } catch (e: any) {
+          const why = e?.code === 'BAD_KEY' ? 'ShopViaClone22 rejected the key.' : `Could not reach ShopViaClone22 (${e?.code || 'error'}): ${e?.message || ''}`.trim();
+          return successResponse({ keyCheck: { ok: false, error: e?.code || 'ERROR' } }, `Key saved, but the connection test failed. ${why}`);
+        }
+      }
 
       // New Buy Accounts key: test it against Sujan right away so the admin knows it works
       const newLogsKey = typeof body.logs_api_key === 'string' && body.logs_api_key.trim() && !body.logs_api_key.includes('•');
@@ -156,15 +192,15 @@ export async function POST(req: NextRequest) {
     }
 
     if (action === 'revealKey') {
-      const p = body.product as CfProduct;
-      if (!PRODUCTS.includes(p)) return errorResponse('Unknown product.', 400);
-      const key = keyFor(await getCfSettings(), p);
+      const p = body.product as KeyOwner;
+      if (!KEY_OWNERS.includes(p)) return errorResponse('Unknown product.', 400);
+      const key = rawKey(await getCfSettings(), p);
       return successResponse({ key });
     }
 
     if (action === 'clearKey') {
-      const p = body.product as CfProduct;
-      if (!PRODUCTS.includes(p)) return errorResponse('Unknown product.', 400);
+      const p = body.product as KeyOwner;
+      if (!KEY_OWNERS.includes(p)) return errorResponse('Unknown product.', 400);
       await execute(`UPDATE cf_settings SET ${p}_api_key = NULL WHERE id = 1`);
       return successResponse({}, 'API key removed.');
     }
@@ -183,23 +219,31 @@ export async function POST(req: NextRequest) {
 
     if (action === 'balance') {
       const s = await getCfSettings();
-      const read = async (p: CfProduct) => {
-        const key = keyFor(s, p);
+      const read = async (p: KeyOwner) => {
+        const key = rawKey(s, p);
         if (!key) return { product: p, balance: null, error: 'No API key' };
         try {
-          const fn = p === 'numbers' ? numbersApi.getBalance : p === 'logs' ? logsApi.getBalance : smmApi.getBalance;
+          const fn = p === 'numbers' ? numbersApi.getBalance : p === 'logs' ? logsApi.getBalance : p === 'svc' ? svcApi.getBalance : smmApi.getBalance;
           return { product: p, balance: await fn(key), error: null };
         } catch (e: any) {
           return { product: p, balance: null, error: e?.code || e?.message || 'Failed' };
         }
       };
-      const balances = await Promise.all(PRODUCTS.map(read));
+      const balances = await Promise.all(KEY_OWNERS.map(read));
       return successResponse({ data: balances, balances });
     }
 
     // Buy Accounts: show the first products exactly as Sujan sends them, to pick the price field
     if (action === 'previewLogs') {
       const s = await getCfSettings();
+      if (body.supplier === 'svc') {
+        if (!s.svc_api_key) return errorResponse('Add your ShopViaClone22 API key first.', 400);
+        try {
+          return successResponse({ preview: await svcApi.previewProducts(s.svc_api_key), supplier: 'svc' });
+        } catch (e: any) {
+          return errorResponse(e?.message || e?.code || 'Could not reach ShopViaClone22.', 502);
+        }
+      }
       if (!s.logs_api_key) return errorResponse('Add your Sujan Department API key first.', 400);
       try {
         const preview = await logsApi.previewProducts(s.logs_api_key);
