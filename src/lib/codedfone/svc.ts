@@ -11,8 +11,8 @@ import { CodedfoneError, type CfLogProduct } from './client';
 /*       api_key) → { status, msg, trans_id, data: ["login|pass", …] }  */
 /*                                                                     */
 /* Only the buy response is documented, so the others are read         */
-/* defensively. Prices are in the supplier's currency: the admin sets   */
-/* how many naira one unit is worth (svc_rate) and sync converts.       */
+/* defensively. Prices are in USD: the admin sets how many naira $1 is   */
+/* worth (svc_rate) and sync converts.                                  */
 /* Products are stored with sku "svc-<id>".                            */
 /* ------------------------------------------------------------------ */
 

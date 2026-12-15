@@ -13,7 +13,7 @@ export interface CfSettings {
   logs_price_field: string;
   /** ShopViaClone22 (second Buy Accounts supplier) */
   svc_api_key: string;
-  /** naira per 1 unit of ShopViaClone22's price currency; 0 = not set (its products are not synced) */
+  /** naira per $1 (ShopViaClone22 prices are in USD); 0 = not set (its products are not synced) */
   svc_rate: number;
   smm_markup: number;
   auto_sync: boolean;
@@ -294,7 +294,7 @@ async function syncLogs(settings: CfSettings) {
   if (settings.svc_api_key && settings.svc_rate > 0) {
     try {
       const svc = await svcApi.getProducts(settings.svc_api_key);
-      // supplier prices are in its own currency: convert to naira before the markup
+      // ShopViaClone22 prices are in USD: convert to naira before the markup
       for (const p of svc) p.price = p.price > 0 ? Math.round(p.price * settings.svc_rate * 100) / 100 : 0;
       all.push(...svc);
       synced.push(SVC_PREFIX);
@@ -303,7 +303,7 @@ async function syncLogs(settings: CfSettings) {
       errors.push(`ShopViaClone22: ${e?.message || e}`);
     }
   } else if (settings.svc_api_key) {
-    notes.push('ShopViaClone22 skipped: set its naira rate first');
+    notes.push('ShopViaClone22 skipped: set the naira rate for $1 first');
   }
   if (!synced.length && errors.length) throw new Error(errors.join(' | '));
   const products = all.filter((p) => !isUsNumberProduct(p?.category || '', p?.name || ''));

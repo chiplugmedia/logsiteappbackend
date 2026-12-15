@@ -149,8 +149,8 @@ export async function POST(req: NextRequest) {
           const balance = await svcApi.getBalance(saved.svc_api_key);
           return successResponse(
             { keyCheck: { ok: true, balance } },
-            `Saved. ShopViaClone22 key connected, balance ${balance.toLocaleString('en-US', { maximumFractionDigits: 2 })} (their currency).` +
-              (saved.svc_rate > 0 ? ' Run a sync for Accounts to load products.' : ' Set the naira rate, then sync Accounts.')
+            `Saved. ShopViaClone22 key connected, balance $${balance.toLocaleString('en-US', { maximumFractionDigits: 2 })}.` +
+              (saved.svc_rate > 0 ? ' Run a sync for Accounts to load products.' : ' Set the naira rate for $1, then sync Accounts.')
           );
         } catch (e: any) {
           const why = e?.code === 'BAD_KEY' ? 'ShopViaClone22 rejected the key.' : `Could not reach ShopViaClone22 (${e?.code || 'error'}): ${e?.message || ''}`.trim();
