@@ -335,6 +335,21 @@ function credentialStrings(raw: any): string[] {
 }
 
 /** Normalised order: `{ order: { order_id, charge, status, credentials } }` (status upper-case, COMPLETED when credentials arrived). */
+/**
+ * A naira amount from a Sujan object: for each name, `<name>_minor` (kobo, ÷100) wins over `<name>`.
+ * Sujan's reseller API sends money in kobo (e.g. price_minor: 400000 = ₦4,000).
+ */
+function sujanNaira(o: any, names: string[]): number | undefined {
+  if (!o || typeof o !== 'object') return undefined;
+  for (const n of names) {
+    const kobo = num(o[`${n}_minor`], o[`${n}_kobo`]);
+    if (kobo !== undefined) return Math.round(kobo) / 100;
+    const naira = num(o[n]);
+    if (naira !== undefined) return naira;
+  }
+  return undefined;
+}
+
 function normaliseOrder(d: any) {
   const o = unwrap(d)?.order ?? unwrap(d) ?? {};
   const credentials = credentialStrings(o.credentials ?? o.accounts ?? o.items ?? o.delivery ?? o.logs ?? d?.credentials);
@@ -342,7 +357,7 @@ function normaliseOrder(d: any) {
   return {
     order: {
       order_id: String(o.order_id ?? o.id ?? o.reference ?? ''),
-      charge: num(o.charge, o.total, o.total_price, o.amount, o.cost, o.price),
+      charge: sujanNaira(o, ['charge', 'total', 'total_price', 'amount', 'cost', 'price']),
       status: credentials.length && !/CANCEL|FAIL|REFUND/.test(status) ? 'COMPLETED' : status,
       credentials,
     },
@@ -352,7 +367,8 @@ function normaliseOrder(d: any) {
 export const logsApi = {
   async getBalance(key: string): Promise<number> {
     const d = unwrap(await sujanRequest(key, 'GET', '/reseller/v1/balance'));
-    return num(d?.balance, d?.wallet_balance, d?.available_balance, d?.amount, typeof d === 'number' ? d : undefined) ?? 0;
+    if (typeof d === 'number') return d;
+    return sujanNaira(d, ['balance', 'wallet_balance', 'available_balance', 'amount']) ?? 0;
   },
 
   /** One page of the catalog, normalised (the API may or may not paginate). */
