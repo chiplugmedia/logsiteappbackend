@@ -87,6 +87,13 @@ export async function PUT(
     updateParams.push(phone);
   }
   if (role !== undefined) {
+    // Only known roles; admin access is granted / removed on the Admins page (it also signs the user out)
+    const ROLES = ['user', 'vendor', 'driver', 'manager', 'assistant', 'admin'];
+    if (!ROLES.includes(String(role))) return errorResponse('Unknown role.', 400);
+    const current = await queryRow<any>('SELECT role FROM users WHERE id = ?', [user.id]);
+    if ((role === 'admin') !== (current?.role === 'admin')) {
+      return errorResponse('Use Users Management → Admins to add or remove an admin.', 400);
+    }
     updateFields.push('role = ?');
     updateParams.push(role);
   }
