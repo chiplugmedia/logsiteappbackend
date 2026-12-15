@@ -298,7 +298,16 @@ async function syncLogs(settings: CfSettings) {
     updated,
     removed: gone.affectedRows,
     skipped: excluded,
-    note: `${rows.length} products${excluded ? `, ${excluded} US eSIM excluded` : ''}`,
+    note: (() => {
+      // products Sujan sent without a price we could read: they get ₦0 and are hidden from users
+      const noPrice = products.filter((p) => !(Number(p.price) > 0));
+      if (noPrice.length) console.warn('[Sync logs] no price for', noPrice.length, 'products; e.g.', noPrice[0].sku, noPrice[0].priceDebug);
+      return (
+        `${rows.length} products, sell price = Sujan cost + ${settings.logs_markup}%` +
+        (excluded ? `, ${excluded} US eSIM excluded` : '') +
+        (noPrice.length ? `. ${noPrice.length} had no readable Sujan price (e.g. ${noPrice[0].priceDebug || noPrice[0].sku})` : '')
+      );
+    })(),
   };
 }
 

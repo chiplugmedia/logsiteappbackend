@@ -172,6 +172,8 @@ export interface CfLogProduct {
   in_stock: boolean;
   min: number;
   max: number;
+  /** when no price was found: the raw fields that looked price-like (for the sync report) */
+  priceDebug?: string;
 }
 
 /** Map an HTTP status / provider message onto the error codes orders.ts understands. */
@@ -239,6 +241,22 @@ const num = (...vals: any[]) => {
   return undefined;
 };
 
+/** A money value from Sujan: 1500, "1500", "₦1,500.00", "NGN 1,500", or { amount | value | ngn: … } */
+const money = (v: any): number | undefined => {
+  if (v === undefined || v === null || v === '') return undefined;
+  if (typeof v === 'number') return Number.isFinite(v) && v > 0 ? v : undefined;
+  if (typeof v === 'string') {
+    const n = Number(v.replace(/,/g, '').replace(/[^0-9.]/g, ''));
+    return Number.isFinite(n) && n > 0 ? n : undefined;
+  }
+  if (typeof v === 'object') return money(v.amount ?? v.value ?? v.ngn ?? v.NGN ?? v.naira ?? v.price);
+  return undefined;
+};
+const PRICE_KEYS = [
+  'price', 'unit_price', 'selling_price', 'sell_price', 'reseller_price', 'price_ngn', 'ngn_price', 'naira_price',
+  'price_per_unit', 'amount', 'cost', 'cost_price', 'unit_cost', 'rate',
+];
+
 function normaliseProduct(p: any): CfLogProduct | null {
   const id = p?.id ?? p?.product_id ?? p?.sku;
   if (id === undefined || id === null || id === '') return null;
@@ -250,11 +268,18 @@ function normaliseProduct(p: any): CfLogProduct | null {
     category: String((cat && typeof cat === 'object' ? cat.name ?? cat.title : cat) || 'Accounts'),
     name: String(p.name ?? p.title ?? p.product_name ?? `Product ${id}`),
     description: p.description ?? p.details ?? undefined,
-    price: num(p.price, p.unit_price, p.amount, p.cost, p.rate) ?? 0,
+    price: PRICE_KEYS.map((k) => money(p[k])).find((x) => x !== undefined) ?? 0,
     stock: stock ?? -1, // -1 = untracked
     in_stock: inStock,
     min: Math.max(1, num(p.min, p.min_quantity, p.min_qty) ?? 1),
     max: Math.max(1, num(p.max, p.max_quantity, p.max_qty) ?? (stock !== undefined ? Math.max(1, stock) : 20)),
+    priceDebug: PRICE_KEYS.some((k) => money(p[k]) !== undefined)
+      ? undefined
+      : Object.entries(p)
+          .filter(([k]) => /price|cost|amount|rate|naira|ngn/i.test(k))
+          .map(([k, v]) => `${k}=${typeof v === 'object' ? JSON.stringify(v) : String(v)}`)
+          .join(', ')
+          .slice(0, 200) || `fields: ${Object.keys(p).join(', ').slice(0, 200)}`,
   };
 }
 
