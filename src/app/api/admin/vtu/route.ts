@@ -6,6 +6,7 @@ import {
   testVtuConnection,
   adminListVtuOrders,
   adminResolveVtu,
+  recheckVtuOrder,
   VtuError,
 } from '@/lib/vtu';
 
@@ -36,8 +37,9 @@ export async function GET(req: NextRequest) {
 
 /**
  * POST /api/admin/vtu
- *   { action: 'save', apiKey?, accountEmail?, enabled?, markups?, clearApiKey? }
- *   { action: 'test' }                         → checks the key (+ WhogoPay balance if the account email is saved)
+ *   { action: 'save', apiKey?, appId?, businessName?, accountEmail?, signingSecret?, webhookKey?, enabled?, markups?, clearApiKey? }
+ *   { action: 'test' }                         → gets a WhogoPay token and reads the networks list
+ *   { action: 'recheck', id }                  → asks WhogoPay for the payment's latest status
  *   { action: 'resolve', id, resolution: 'refund' | 'complete' }
  */
 export async function POST(req: NextRequest) {
@@ -50,8 +52,19 @@ export async function POST(req: NextRequest) {
         const b = await testVtuConnection();
         return successResponse(
           { balance: b },
-          b.balance !== null ? `Connected to WhogoPay. Balance: ₦${b.balance.toLocaleString()}.` : 'Connected to WhogoPay. Add your WhogoPay login email to also see the balance.'
+          `Connected to WhogoPay API v2 (${b.networks} networks).` + (b.signing ? ' POST signing is on.' : ' Add the signing secret so requests keep working if WhogoPay switches signing on.')
         );
+      }
+      case 'recheck': {
+        const r = await recheckVtuOrder(Number(body.id));
+        const text: Record<string, string> = {
+          completed: 'WhogoPay says it was delivered: marked completed.',
+          refunded: 'WhogoPay says it failed: refunded to the user.',
+          pending: 'Still processing at WhogoPay.',
+          ignored: `WhogoPay status: ${r.state}. Nothing changed.`,
+          success_after_refund: 'WhogoPay says it was delivered, but it was already refunded. Check it.',
+        };
+        return successResponse({ recheck: r }, text[r.result] || `WhogoPay status: ${r.state}.`);
       }
       case 'resolve': {
         if (body.resolution !== 'refund' && body.resolution !== 'complete') return errorResponse('Choose refund or complete.', 400);
@@ -64,7 +77,7 @@ export async function POST(req: NextRequest) {
       }
     }
   } catch (err: any) {
-    if (err instanceof VtuError) return errorResponse(err.code === 'UNAUTHORIZED' ? 'WhogoPay rejected the API key. Copy it again from WhogoPay → API Key.' : err.message, err.status >= 500 ? 502 : 400);
+    if (err instanceof VtuError) return errorResponse(err.code === 'UNAUTHORIZED' ? err.message || 'WhogoPay rejected the API credentials. Copy them again from WhogoPay → Developers → API Credentials.' : err.message, err.status >= 500 ? 502 : 400);
     console.error('[admin/vtu POST]', err);
     return errorResponse(err?.message || 'Could not save.', 500);
   }

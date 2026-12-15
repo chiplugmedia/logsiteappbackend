@@ -3,10 +3,14 @@ import type { PoolConnection } from 'mysql2/promise';
 import { query, queryRow, execute, withTransaction } from '@/lib/db';
 
 /* ------------------------------------------------------------------ */
-/* Bills / VTU — airtime, data, cable TV, electricity, WAEC PINs and    */
-/* betting top-ups through WhogoPay                                     */
-/* (https://documenter.getpostman.com/view/38628956/2sAXqy2KEL),        */
+/* Bills / VTU — airtime, data, cable TV, electricity, exam PINs and    */
+/* betting top-ups through WhogoPay API v2                              */
+/* (https://app.whogopay.com.ng/docs?cat=bill-payments),                */
 /* paid from the user's wallet (users.funds).                           */
+/*                                                                      */
+/* Auth: the API secret key (fgk_…) is exchanged for a bearer token at  */
+/* POST /api/auth/api-token; every call then sends that token plus      */
+/* X-Merchant-App-Id. POSTs are signed (X-Req-Timestamp/-Signature).    */
 /*                                                                      */
 /* Money flow:                                                          */
 /*  1. Price is worked out on the server: WhogoPay price + admin markup. */
@@ -20,7 +24,8 @@ import { query, queryRow, execute, withTransaction } from '@/lib/db';
 /*  4. Refunds are idempotent (guarded by refunded = 0).                */
 /* ------------------------------------------------------------------ */
 
-export const WHOGOPAY_BASE = 'https://whogopay.com.ng/api/v1';
+export const WHOGOPAY_BASE = 'https://app.whogopay.com.ng';
+const BILLS = '/api/bill-payments';
 
 export type VtuType = 'airtime' | 'data' | 'cable' | 'electricity' | 'exam' | 'betting';
 export const VTU_TYPES: VtuType[] = ['airtime', 'data', 'cable', 'electricity', 'exam', 'betting'];
@@ -115,14 +120,22 @@ export async function ensureVtuTables() {
     UNIQUE KEY \`uq_vtu_item\` (\`kind\`, \`parent\`, \`code\`),
     INDEX \`idx_vtu_item_kind\` (\`kind\`, \`enabled\`)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
+  // API v2: the plan / product code WhogoPay wants as system_code on purchase
+  try {
+    await execute('ALTER TABLE `vtu_items` ADD COLUMN `system_code` VARCHAR(80) NULL AFTER `code`');
+  } catch (e: any) {
+    if (e?.code !== 'ER_DUP_FIELDNAME') throw e;
+  }
   ensured = true;
 }
 
 export const vtuRef = (id: number) => `BIL-${String(id).padStart(6, '0')}`;
 
 /* ------------------------------ settings ------------------------------ */
-// app_settings keys: vtu_enabled, vtu_api_key (encrypted), vtu_markups (JSON % per type),
-// vtu_account_email (WhogoPay login email — only used to read the WhogoPay balance)
+// app_settings keys: vtu_enabled, vtu_markups (JSON % per type),
+//  vtu_api_key (API secret key fgk_…, encrypted), vtu_app_id, vtu_business_name, vtu_account_email
+//  (the three identity values from WhogoPay → Developers → API Credentials),
+//  vtu_signing_secret (POST signing secret, encrypted), vtu_webhook_key (webhook signing key, encrypted)
 
 const DEFAULT_MARKUP: Record<VtuType, number> = { airtime: 3, data: 5, cable: 2, electricity: 2, exam: 5, betting: 1 };
 
@@ -151,7 +164,19 @@ function unseal(stored: string) {
   }
 }
 
-export type VtuConfig = { enabled: boolean; apiKey: string; accountEmail: string; markups: Record<VtuType, number> };
+export type VtuConfig = {
+  enabled: boolean;
+  apiKey: string;
+  appId: string;
+  businessName: string;
+  accountEmail: string;
+  signingSecret: string;
+  webhookKey: string;
+  markups: Record<VtuType, number>;
+};
+
+/** Everything needed to get a WhogoPay token */
+const credentialsReady = (c: VtuConfig) => !!(c.apiKey && c.appId && c.businessName && c.accountEmail);
 
 export async function getVtuConfig(): Promise<VtuConfig> {
   await ensureVtuTables();
@@ -166,7 +191,11 @@ export async function getVtuConfig(): Promise<VtuConfig> {
   return {
     enabled: m.get('vtu_enabled') === '1',
     apiKey: unseal(m.get('vtu_api_key') || ''),
+    appId: m.get('vtu_app_id') || '',
+    businessName: m.get('vtu_business_name') || '',
     accountEmail: m.get('vtu_account_email') || '',
+    signingSecret: unseal(m.get('vtu_signing_secret') || ''),
+    webhookKey: unseal(m.get('vtu_webhook_key') || ''),
     markups,
   };
 }
@@ -174,35 +203,75 @@ export async function getVtuConfig(): Promise<VtuConfig> {
 const setKey = (k: string, v: string) =>
   execute('INSERT INTO app_settings (k, v) VALUES (?, ?) ON DUPLICATE KEY UPDATE v = VALUES(v)', [k, v]);
 
-/** What the admin page may see — the key is only hinted */
+const hint = (v: string) => (v ? `…${v.slice(-4)}` : null);
+
+/** What the admin page may see — secrets are only hinted */
 export async function getVtuPublicSettings() {
   const c = await getVtuConfig();
   return {
     provider: 'WhogoPay',
     enabled: c.enabled,
+    ready: credentialsReady(c),
     hasApiKey: !!c.apiKey,
-    apiKeyHint: c.apiKey ? `…${c.apiKey.slice(-4)}` : null,
+    apiKeyHint: hint(c.apiKey),
+    appId: c.appId,
+    businessName: c.businessName,
     accountEmail: c.accountEmail,
+    hasSigningSecret: !!c.signingSecret,
+    signingSecretHint: hint(c.signingSecret),
+    hasWebhookKey: !!c.webhookKey,
+    webhookKeyHint: hint(c.webhookKey),
+    webhookUrl: `${(process.env.NEXT_PUBLIC_API_URL || '').replace(/\/+$/, '')}/api/webhooks/whogopay-bills`,
     markups: c.markups,
   };
 }
 
+const secretInput = (v: any, what: string) => {
+  const k = String(v).trim().replace(/^Bearer\s+/i, '');
+  if (k.length < 8 || k.length > 400 || /\s/.test(k)) throw new VtuError(`That does not look like a WhogoPay ${what}.`);
+  return k;
+};
+
 export async function saveVtuSettings(input: any) {
   const cur = await getVtuConfig();
+  let credsChanged = false;
   if (typeof input.apiKey === 'string' && input.apiKey.trim()) {
-    const key = input.apiKey.trim().replace(/^Bearer\s+/i, '');
-    if (key.length < 10 || key.length > 300 || /\s/.test(key)) throw new VtuError('That does not look like a WhogoPay API key.');
+    const key = secretInput(input.apiKey, 'API secret key');
+    if (!/^fgk_/i.test(key)) throw new VtuError('The WhogoPay API secret key starts with “fgk_” (Developers → API Credentials).');
     await setKey('vtu_api_key', seal(key));
-    clearCatalogCache();
+    credsChanged = true;
   }
-  if (input.clearApiKey) {
-    await setKey('vtu_api_key', '');
-    await setKey('vtu_enabled', '0');
+  if (typeof input.appId === 'string') {
+    const v = input.appId.trim();
+    if (v && !/^[A-Za-z0-9_-]{4,64}$/.test(v)) throw new VtuError('Enter the App ID exactly as shown on WhogoPay (e.g. APP-XXXXXXXXXXXX).');
+    await setKey('vtu_app_id', v);
+    credsChanged = true;
+  }
+  if (typeof input.businessName === 'string') {
+    const v = input.businessName.trim().slice(0, 160);
+    await setKey('vtu_business_name', v);
+    credsChanged = true;
   }
   if (typeof input.accountEmail === 'string') {
     const e = input.accountEmail.trim().toLowerCase();
-    if (e && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e)) throw new VtuError('Enter the email you log in to WhogoPay with.');
+    if (e && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e)) throw new VtuError('Enter the email registered on WhogoPay.');
     await setKey('vtu_account_email', e);
+    credsChanged = true;
+  }
+  if (typeof input.signingSecret === 'string' && input.signingSecret.trim()) {
+    await setKey('vtu_signing_secret', seal(secretInput(input.signingSecret, 'signing secret')));
+  }
+  if (typeof input.webhookKey === 'string' && input.webhookKey.trim()) {
+    await setKey('vtu_webhook_key', seal(secretInput(input.webhookKey, 'webhook signing key')));
+  }
+  if (input.clearApiKey) {
+    for (const k of ['vtu_api_key', 'vtu_signing_secret', 'vtu_webhook_key']) await setKey(k, '');
+    await setKey('vtu_enabled', '0');
+    credsChanged = true;
+  }
+  if (credsChanged) {
+    tokenCache = null;
+    clearCatalogCache();
   }
   if (input.markups && typeof input.markups === 'object') {
     const next = { ...cur.markups };
@@ -217,7 +286,7 @@ export async function saveVtuSettings(input: any) {
   }
   if (typeof input.enabled === 'boolean') {
     const after = await getVtuConfig();
-    if (input.enabled && !after.apiKey) throw new VtuError('Add the WhogoPay API key first.');
+    if (input.enabled && !credentialsReady(after)) throw new VtuError('Add the WhogoPay API secret key, App ID, business name and email first.');
     await setKey('vtu_enabled', input.enabled ? '1' : '0');
   }
   return getVtuPublicSettings();
@@ -258,19 +327,69 @@ function verdict(j: any): 'ok' | 'fail' | 'pending' | 'unknown' {
 
 const messageOf = (j: any) => str(j?.message && typeof j.message === 'string' ? j.message : j?.error || j?.description || '');
 
-async function wg(apiKey: string, method: 'GET' | 'POST', path: string, body?: Record<string, any>, timeoutMs = 25000): Promise<WgReply> {
+/** WhogoPay v2 puts its error code in `description` (e.g. INSUFFICIENT_BALANCE) */
+const codeOf = (j: any) => {
+  const d = str(j?.description);
+  return /^[A-Z0-9_]{3,60}$/.test(d) ? d : '';
+};
+
+/** Customer-safe text for a WhogoPay error code ('' = use the generic text) */
+function codeText(j: any): string {
+  const code = codeOf(j);
+  const d = j?.data || {};
+  const naira = (v: any) => `₦${num(v).toLocaleString()}`;
+  switch (code) {
+    case 'AMOUNT_BELOW_MINIMUM':
+      return d.minimum !== undefined ? `The minimum amount is ${naira(d.minimum)}` : 'The amount is below the minimum';
+    case 'AMOUNT_ABOVE_MAXIMUM':
+      return d.maximum !== undefined ? `The maximum amount is ${naira(d.maximum)}` : 'The amount is above the maximum';
+    case 'AMOUNT_INVALID':
+      return 'Enter a valid amount';
+    case 'PHONE_INVALID':
+    case 'PHONE_REQUIRED':
+      return 'Enter a valid phone number';
+    case 'NETWORK_NOT_DETECTED':
+      return 'We could not detect the network for this number';
+    case 'VALIDATION_FAILED':
+      return d.missing_field ? `Missing ${String(d.missing_field).replace(/_/g, ' ')}` : 'The details could not be verified';
+    case 'GATEWAY_NOT_AVAILABLE':
+    case 'SERVICE_DISABLED':
+    case 'BILL_PAYMENTS_DISABLED':
+    case 'BILL_PAYMENTS_EMERGENCY_STOP':
+      return 'This service is not available right now';
+    default:
+      return '';
+  }
+}
+
+/* ---- token (POST /api/auth/api-token), reused until it expires unless WhogoPay marks it single-use ---- */
+
+let tokenCache: { token: string; exp: number; owner: string } | null = null;
+const credOwner = (c: VtuConfig) => crypto.createHash('sha256').update(`${c.apiKey}|${c.appId}|${c.businessName}|${c.accountEmail}`).digest('hex');
+
+/** POST signing: HMAC-SHA256(appId \n METHOD \n path \n timestamp \n rawBody) with the signing secret */
+function signing(c: VtuConfig, method: string, path: string, raw: string): Record<string, string> {
+  if (method !== 'POST' || !c.signingSecret) return {};
+  const ts = String(Math.floor(Date.now() / 1000));
+  const sig = crypto.createHmac('sha256', c.signingSecret).update(`${c.appId}\n${method}\n${path.split('?')[0]}\n${ts}\n${raw}`).digest('hex');
+  return { 'X-Req-Timestamp': ts, 'X-Req-Signature': sig };
+}
+
+async function send(c: VtuConfig, bearer: string, method: 'GET' | 'POST', path: string, body?: Record<string, any>, timeoutMs = 25000): Promise<WgReply> {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  const raw = method === 'POST' ? JSON.stringify(body || {}) : '';
   let res: Response;
   try {
     res = await fetch(`${WHOGOPAY_BASE}${path}`, {
       method,
       headers: {
         Accept: 'application/json',
-        ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
-        ...(method === 'POST' ? { 'Content-Type': 'application/json' } : {}),
+        Authorization: `Bearer ${bearer}`,
+        'X-Merchant-App-Id': c.appId,
+        ...(method === 'POST' ? { 'Content-Type': 'application/json', ...signing(c, method, path, raw) } : {}),
       },
-      body: method === 'POST' ? JSON.stringify(body || {}) : undefined,
+      body: method === 'POST' ? raw : undefined,
       signal: ctrl.signal,
       cache: 'no-store',
     });
@@ -287,41 +406,72 @@ async function wg(apiKey: string, method: 'GET' | 'POST', path: string, body?: R
   return { http: res.status, json, text };
 }
 
+async function getToken(c: VtuConfig): Promise<string> {
+  if (!credentialsReady(c)) throw new VtuError('Bill payments are not set up yet.', 503, 'DISABLED');
+  const owner = credOwner(c);
+  const now = Math.floor(Date.now() / 1000);
+  if (tokenCache && tokenCache.owner === owner && tokenCache.exp - 60 > now) return tokenCache.token;
+  const r = await send(c, c.apiKey, 'POST', '/api/auth/api-token', { app_id: c.appId, business_name: c.businessName, email: c.accountEmail });
+  const token = str(r.json?.data?.api_token);
+  if (r.http >= 200 && r.http < 300 && verdict(r.json) !== 'fail' && token) {
+    const oneTime = r.json?.data?.one_time_usage === true;
+    const exp = Number(r.json?.data?.expires_at) || now + 600;
+    tokenCache = oneTime ? null : { token, exp, owner };
+    return token;
+  }
+  const code = codeOf(r.json) || `HTTP ${r.http}`;
+  console.error('[WhogoPay token]', r.http, code);
+  if (r.http >= 500 || !r.json) throw new VtuError('The bills provider is not responding right now.', 502, 'PROVIDER_ERROR');
+  throw new VtuError(
+    code === 'INVALID_IDENTITY'
+      ? 'WhogoPay refused the business name or email: copy them exactly from WhogoPay → Developers → API Credentials.'
+      : `WhogoPay refused the API credentials (${code}).`,
+    401,
+    'UNAUTHORIZED'
+  );
+}
+
+const TOKEN_CODES = new Set(['INVALID_CREDENTIAL', 'TOKEN_REPLAYED', 'TOKEN_EXPIRED', 'TOKEN_INVALID']);
+
+/** Authenticated call; a refused token is replaced once (a purchase is safe to resend: our reference is the idempotency key) */
+async function wg(c: VtuConfig, method: 'GET' | 'POST', path: string, body?: Record<string, any>, timeoutMs = 25000): Promise<WgReply> {
+  let r = await send(c, await getToken(c), method, path, body, timeoutMs);
+  if (r.http === 401 || TOKEN_CODES.has(codeOf(r.json))) {
+    tokenCache = null;
+    r = await send(c, await getToken(c), method, path, body, timeoutMs);
+  }
+  return r;
+}
+
 /** For lookups (plans, validation): anything but a clear success is an error */
-async function wgOk(apiKey: string, method: 'GET' | 'POST', path: string, body?: Record<string, any>, notFound = 'Not found.') {
-  const r = await wg(apiKey, method, path, body);
+async function wgOk(c: VtuConfig, method: 'GET' | 'POST', path: string, body?: Record<string, any>, notFound = 'Not found.') {
+  const r = await wg(c, method, path, body);
   const v = verdict(r.json);
   if (r.http >= 200 && r.http < 300 && (v === 'ok' || (v === 'unknown' && r.json))) return r.json;
-  const msg = messageOf(r.json);
-  console.error('[WhogoPay]', method, path, r.http, msg.slice(0, 200) || r.text.slice(0, 200));
-  if (r.http === 401 || /token|authori/i.test(msg)) throw new VtuError('The bills provider rejected our API key.', 401, 'UNAUTHORIZED');
+  const code = codeOf(r.json);
+  const msg = codeText(r.json) || (code ? '' : messageOf(r.json));
+  console.error('[WhogoPay]', method, path.split('?')[0], r.http, code || messageOf(r.json).slice(0, 200) || r.text.slice(0, 200));
+  if (r.http === 401 || TOKEN_CODES.has(code)) throw new VtuError('The bills provider rejected our API credentials.', 401, 'UNAUTHORIZED');
+  if (code === 'ACCOUNT_NOT_ELIGIBLE') throw new VtuError('Bill payments are not enabled on the WhogoPay account.', 503, 'PROVIDER_ERROR');
   if (r.http === 429) throw new VtuError('Too many requests. Please wait a moment.', 429, 'RATE_LIMITED');
   if (r.http >= 500 || !r.json) throw new VtuError('The bills provider is not responding right now.', 502, 'PROVIDER_ERROR');
-  throw new VtuError(msg || notFound, r.http === 404 ? 404 : 400, 'REJECTED');
+  throw new VtuError(msg || notFound, r.http === 404 ? 404 : 400, code || 'REJECTED');
 }
 
 async function requireKey() {
   const c = await getVtuConfig();
-  if (!c.enabled || !c.apiKey) throw new VtuError('Bill payments are not available right now.', 503, 'DISABLED');
+  if (!c.enabled || !credentialsReady(c)) throw new VtuError('Bill payments are not available right now.', 503, 'DISABLED');
   return c;
 }
 
-/** Admin "Test connection": checks the key and, when the account email is saved, reads the WhogoPay balance */
+/** Admin "Test connection": gets a fresh token and reads the networks list */
 export async function testVtuConnection() {
   const c = await getVtuConfig();
-  if (!c.apiKey) throw new VtuError('Add the WhogoPay API key first.');
-  await wgOk(c.apiKey, 'POST', '/fetch/network-id', {});
-  let balance: number | null = null;
-  if (c.accountEmail) {
-    try {
-      // the field name really is "eemailmail" in WhogoPay's API
-      const r: any = await wgOk(c.apiKey, 'POST', '/get-user-balance', { eemailmail: c.accountEmail });
-      balance = num(r?.details?.balance ?? r?.balance);
-    } catch (e) {
-      console.error('[WhogoPay balance]', (e as Error).message);
-    }
-  }
-  return { balance, currency: 'NGN' };
+  if (!credentialsReady(c)) throw new VtuError('Add the WhogoPay API secret key, App ID, business name and email first.');
+  tokenCache = null;
+  const r: any = await wgOk(c, 'GET', `${BILLS}/networks`);
+  const networks = Array.isArray(r?.data?.networks) ? r.data.networks.length : 0;
+  return { balance: null as number | null, currency: 'NGN', networks, signing: !!c.signingSecret };
 }
 
 /* ------------------------------ catalog (cached) ------------------------------ */
@@ -339,41 +489,35 @@ async function cached<T>(key: string, load: () => Promise<T>): Promise<T> {
 
 const sell = (cost: number, markupPct: number) => Math.ceil(cost * (1 + markupPct / 100));
 
-/** WhogoPay logo → absolute https URL (or null) */
+/** WhogoPay logo → absolute https URL (or null); v2 sends paths like /assets/bill-logos/… */
 const logoUrl = (v: any): string | null => {
   const s = str(v);
   if (!s) return null;
   if (/^https:\/\//i.test(s)) return s;
   if (/^http:\/\//i.test(s)) return s.replace(/^http:/i, 'https:');
   if (s.startsWith('//')) return `https:${s}`;
-  if (/^[\w./-]+\.(png|jpe?g|svg|webp|gif)$/i.test(s)) return `https://whogopay.com.ng/${s.replace(/^\/+/, '')}`;
+  if (/^[\w./-]+\.(png|jpe?g|svg|webp|gif)$/i.test(s)) return `${WHOGOPAY_BASE}/${s.replace(/^\/+/, '')}`;
   return null;
 };
 
+const listOf = (r: any, key: string): any[] => (Array.isArray(r?.data?.[key]) ? r.data[key] : Array.isArray(r?.data) ? r.data : []);
+
 type Network = { id: number; name: string; logo?: string | null };
-// WhogoPay's fixed ids (MTN=1, AIRTEL=2, GLO=3, 9MOBILE=4); refreshed from /fetch/network-id when possible
+// WhogoPay v2 fixed ids: 1 MTN, 2 GLO, 3 9MOBILE, 4 AIRTEL (refreshed from /networks when possible)
 const FALLBACK_NETWORKS: Network[] = [
   { id: 1, name: 'MTN' },
-  { id: 2, name: 'AIRTEL' },
-  { id: 3, name: 'GLO' },
-  { id: 4, name: '9MOBILE' },
+  { id: 2, name: 'GLO' },
+  { id: 3, name: '9MOBILE' },
+  { id: 4, name: 'AIRTEL' },
 ];
 
-async function rawNetworks(key: string): Promise<Network[]> {
+async function rawNetworks(c: VtuConfig): Promise<Network[]> {
   return cached('networks', async () => {
     try {
-      const r: any = await wgOk(key, 'POST', '/fetch/network-id', {});
-      const list: Network[] = (Array.isArray(r.content) ? r.content : [])
-        .map((n: any) => ({ id: Number(n.id), name: str(n.network).toUpperCase(), logo: logoUrl(n.logo) }))
+      const r: any = await wgOk(c, 'GET', `${BILLS}/networks`);
+      const list: Network[] = listOf(r, 'networks')
+        .map((n: any) => ({ id: Number(n.network_id), name: str(n.network).toUpperCase(), logo: logoUrl(n.network_logo || n.logo_url) }))
         .filter((n: Network) => n.id > 0 && n.name);
-      if (list.length && list.some((n) => !n.logo)) {
-        // logos are also on /fetch/available-networks
-        try {
-          const a: any = await wgOk(key, 'POST', '/fetch/available-networks', {});
-          const logos = new Map<string, string | null>((Array.isArray(a.content) ? a.content : []).map((n: any) => [str(n.network).toUpperCase(), logoUrl(n.logo)]));
-          for (const n of list) n.logo = n.logo || logos.get(n.name) || null;
-        } catch {}
-      }
       return list.length ? list : FALLBACK_NETWORKS;
     } catch (e) {
       if ((e as VtuError).code === 'UNAUTHORIZED') throw e;
@@ -382,61 +526,114 @@ async function rawNetworks(key: string): Promise<Network[]> {
   });
 }
 
-type DataPlan = { code: string; networkId: number; network: string; type: string; size: string; name: string; cost: number };
-async function rawDataPlans(key: string): Promise<DataPlan[]> {
-  return cached('data-plans', async () => {
-    const [r, nets]: any[] = await Promise.all([wgOk(key, 'POST', '/fetch/plans/all', {}), rawNetworks(key)]);
-    const out: DataPlan[] = [];
-    const content = r.content && typeof r.content === 'object' ? r.content : {};
-    for (const [netName, plans] of Object.entries<any>(content)) {
-      if (!Array.isArray(plans)) continue;
-      for (const p of plans) {
-        const network = str(p.network || netName).toUpperCase();
-        const networkId = Number(p.network_id) || nets.find((n: Network) => n.name === network)?.id || 0;
-        out.push({
-          code: str(p.product_id),
-          networkId,
-          network,
-          type: str(p.product_type),
-          size: str(p.product_size),
-          name: str(p.product_name || p.product_text),
-          cost: num(p.product_price),
-        });
+/** One catalogue plan (GET /plans), amount = what WhogoPay charges us */
+type Plan = { code: string; systemCode: string; identity: string; name: string; cost: number; raw: any };
+
+/** Every plan of a product type (all pages) */
+async function rawPlans(c: VtuConfig, productType: 'DATA' | 'CABLE' | 'EDUCATION'): Promise<Plan[]> {
+  return cached(`plans-${productType}`, async () => {
+    const out: Plan[] = [];
+    for (let page = 1; page <= 50; page++) {
+      const r: any = await wgOk(c, 'GET', `${BILLS}/plans?product_type=${productType}&page=${page}&per_page=100`);
+      for (const p of listOf(r, 'plans')) {
+        const systemCode = str(p.system_code);
+        const identity = str(p.identity_code);
+        const code = str(p.package_id) || identity || systemCode;
+        if (!code || !systemCode) continue;
+        out.push({ code, systemCode, identity, name: str(p.product_name || p.plan_name || identity), cost: num(p.amount ?? p.price), raw: p });
       }
+      if (!r?.data?.pagination?.has_next) break;
     }
-    return out.filter((p) => p.code && p.networkId && p.cost > 0);
+    return out;
+  });
+}
+
+/** Which of `names` a plan belongs to (by its own field, else by its codes / name) */
+const ownerOf = (p: Plan, names: string[], field?: any) => {
+  const f = str(field).toUpperCase();
+  if (f && names.includes(f)) return f;
+  const text = `${p.systemCode} ${p.identity} ${p.name}`.toUpperCase();
+  return names.find((n) => new RegExp(`(^|[^A-Z0-9])${n.replace(/[^A-Z0-9]/g, '')}`).test(text.replace(/ETISALAT/g, '9MOBILE'))) || '';
+};
+
+type DataPlan = { code: string; systemCode: string; networkId: number; network: string; type: string; size: string; name: string; validity: string | null; cost: number };
+async function rawDataPlans(c: VtuConfig): Promise<DataPlan[]> {
+  return cached('data-plans', async () => {
+    const [plans, nets] = await Promise.all([rawPlans(c, 'DATA'), rawNetworks(c)]);
+    const names = nets.map((n) => n.name);
+    return plans
+      .map((p) => {
+        const byId = nets.find((n) => n.id === Number(p.raw.network_id));
+        const network = byId?.name || ownerOf(p, names, p.raw.network);
+        const net = nets.find((n) => n.name === network);
+        const size = p.raw.plan_size || p.raw.product_size || (p.name.match(/\d+(?:\.\d+)?\s?(?:GB|MB|TB)/i)?.[0] ?? '');
+        return {
+          code: p.code,
+          systemCode: p.systemCode,
+          networkId: net?.id || 0,
+          network,
+          type: str(p.raw.data_type || p.raw.plan_type),
+          size: str(size),
+          name: p.name,
+          validity: str(p.raw.plan_validity || p.raw.validity) || validityOf(p.name),
+          cost: p.cost,
+        };
+      })
+      .filter((p) => p.code && p.networkId && p.cost > 0);
   });
 }
 
 type Disco = { code: string; name: string; logo: string | null };
-async function rawDiscos(key: string): Promise<Disco[]> {
+async function rawDiscos(c: VtuConfig): Promise<Disco[]> {
   return cached('discos', async () => {
-    const r: any = await wgOk(key, 'GET', '/discos-fetch-m-wgp-africa');
-    return (Array.isArray(r.data) ? r.data : [])
-      .map((d: any) => ({ code: str(d.disco).toUpperCase(), name: str(d.company || d.disco), logo: logoUrl(d.logo) }))
+    const r: any = await wgOk(c, 'GET', `${BILLS}/discos`);
+    return listOf(r, 'discos')
+      .map((d: any) => ({ code: str(d.code).toUpperCase(), name: str(d.name || d.code), logo: logoUrl(d.logo_url || d.logo) }))
       .filter((d: Disco) => d.code);
   });
 }
 
-async function rawWaec(key: string) {
-  return cached('waec', async () => {
-    const r: any = await wgOk(key, 'POST', '/waec-result-checker-validate-m-wgp-africa', { serviceCode: 'WAV', type: 'WAEC' });
-    const p = Array.isArray(r?.data?.product) ? r.data.product[0] : r?.data?.product;
-    return { cost: num(p?.price), available: p?.availability != null ? Number(p.availability) : null };
+type Provider = { code: string; name: string; logo: string | null };
+async function rawProviders(c: VtuConfig, productType: 'CABLE' | 'BETTING'): Promise<Provider[]> {
+  return cached(`providers-${productType}`, async () => {
+    const r: any = await wgOk(c, 'GET', `${BILLS}/providers?product_type=${productType}`);
+    return listOf(r, 'providers')
+      .map((p: any) => ({ code: str(p.code).toUpperCase(), name: str(p.name || p.code), logo: logoUrl(p.logo_url || p.logo) }))
+      .filter((p: Provider) => p.code);
   });
 }
 
-type Bookmaker = { id: string; name: string; logo: string | null };
-async function rawBookmakers(): Promise<Bookmaker[]> {
-  return cached('betting', async () => {
-    const r = await wg('', 'GET', '/betting/platforms');
-    const list = r.json?.message?.details;
-    if (!Array.isArray(list)) throw new VtuError('Could not load betting platforms.', 502, 'PROVIDER_ERROR');
-    return list
-      .filter((b: any) => b.active === undefined || b.active === true || b.active === 1 || lower(b.active) === 'true' || lower(b.active) === '1')
-      .map((b: any) => ({ id: str(b.id), name: str(b.title || b.id), logo: logoUrl(b.logo) }))
-      .filter((b: Bookmaker) => b.id);
+type CablePlan = { code: string; systemCode: string; cable: string; name: string; validity: string; cost: number };
+async function rawCablePlans(c: VtuConfig): Promise<CablePlan[]> {
+  return cached('cable-plans', async () => {
+    const [plans, providers] = await Promise.all([rawPlans(c, 'CABLE'), rawProviders(c, 'CABLE').catch(() => [] as Provider[])]);
+    const names = [...new Set([...providers.map((p) => p.code), ...CABLES.map((x) => x.key)])];
+    return plans
+      .map((p) => ({
+        code: p.code,
+        systemCode: p.systemCode,
+        cable: ownerOf(p, names, p.raw.network || p.raw.provider),
+        name: p.name,
+        validity: str(p.raw.plan_validity || p.raw.validity) || validityOf(p.name) || '1 month',
+        cost: p.cost,
+      }))
+      .filter((p) => p.cable && p.cost > 0);
   });
+}
+
+type ExamPlan = { code: string; systemCode: string; examType: string; name: string; cost: number };
+async function rawExams(c: VtuConfig): Promise<ExamPlan[]> {
+  return cached('exams', async () =>
+    (await rawPlans(c, 'EDUCATION'))
+      .map((p) => ({
+        code: p.code,
+        systemCode: p.systemCode,
+        examType: str(p.raw.exam_type || p.raw.network || p.identity.split('-')[0] || p.name.split(/\s+/)[0]).toUpperCase(),
+        name: p.name,
+        cost: p.cost,
+      }))
+      .filter((p) => p.cost > 0)
+  );
 }
 
 export const CABLES = [
@@ -444,7 +641,6 @@ export const CABLES = [
   { key: 'GOTV', name: 'GOtv' },
   { key: 'STARTIMES', name: 'StarTimes' },
 ] as const;
-type CableKey = (typeof CABLES)[number]['key'];
 
 /* ------------------------------ price list (vtu_items) ------------------------------ */
 
@@ -459,6 +655,8 @@ export interface VtuItem {
   kind: ItemKind;
   parent: string;
   code: string;
+  /** WhogoPay v2 system_code for this plan (data / cable_plan / exam) */
+  systemCode: string | null;
   name: string;
   logo: string | null;
   planType: string | null;
@@ -484,6 +682,7 @@ function rowToItem(r: any): VtuItem {
     kind: r.kind,
     parent: r.parent || '',
     code: r.code,
+    systemCode: r.system_code || null,
     name: r.name,
     logo: r.logo || null,
     planType: r.plan_type || null,
@@ -556,7 +755,7 @@ const validityOf = (text: string) => {
 
 export async function syncVtuItems(only?: ItemKind) {
   const c = await getVtuConfig();
-  if (!c.apiKey) throw new VtuError('Add the WhogoPay API key first.');
+  if (!credentialsReady(c)) throw new VtuError('Add the WhogoPay API credentials first.');
   clearCatalogCache();
   await ensureVtuTables();
   const m = c.markups; // only used as the starting price for items that are new
@@ -571,79 +770,85 @@ export async function syncVtuItems(only?: ItemKind) {
     }
   };
   const count = (kind: string, r: 'added' | 'updated') => (out[kind][r] += 1);
+  /** hide what WhogoPay no longer lists (upsert sets available = 1 again) */
+  const hideAll = (kind: ItemKind) => execute('UPDATE vtu_items SET available = 0 WHERE kind = ?', [kind]);
 
   await run('airtime', async () => {
-    for (const n of await rawNetworks(c.apiKey)) {
+    const nets = await rawNetworks(c);
+    await hideAll('airtime');
+    for (const n of nets) {
       count('airtime', await upsertItem('airtime', '', String(n.id), { name: prettyNet(n.name), logo: n.logo || null }, { discount_pct: 100 + m.airtime, cost_pct: 100, min_amount: 50, max_amount: 50000 }));
     }
   });
   await run('data', async () => {
-    const plans = await rawDataPlans(c.apiKey);
+    const plans = await rawDataPlans(c);
     if (!plans.length) throw new Error('WhogoPay returned no data plans');
-    await execute(`UPDATE vtu_items SET available = 0 WHERE kind = 'data'`);
+    await hideAll('data');
     for (const p of plans) {
-      const label = p.name || p.size;
       count(
         'data',
         await upsertItem(
           'data',
           String(p.networkId),
           p.code,
-          { name: `${prettyNet(p.network)} ${p.size || p.name}`.trim(), plan_type: p.type || null, size: p.size || null, cost: p.cost },
-          { price: sell(p.cost, m.data), validity: validityOf(label) || '30 days' }
+          { system_code: p.systemCode, name: p.name || `${prettyNet(p.network)} ${p.size}`.trim(), plan_type: p.type || null, size: p.size || null, cost: p.cost },
+          { price: sell(p.cost, m.data), validity: p.validity || '30 days' }
         )
       );
     }
   });
   await run('electricity', async () => {
-    for (const d of await rawDiscos(c.apiKey)) {
+    const list = await rawDiscos(c);
+    await hideAll('electricity');
+    for (const d of list) {
       count('electricity', await upsertItem('electricity', '', d.code, { name: d.name, logo: d.logo }, { discount_pct: 100 + m.electricity, cost_pct: 100, min_amount: 500, max_amount: 500000 }));
     }
   });
   await run('exam', async () => {
-    const w = await rawWaec(c.apiKey);
-    if (w.cost > 0) count('exam', await upsertItem('exam', '', 'WAEC', { name: 'WAEC Result Checker', cost: w.cost }, { price: sell(w.cost, m.exam) }));
+    const list = await rawExams(c);
+    await hideAll('exam');
+    for (const x of list) {
+      count('exam', await upsertItem('exam', '', x.code, { system_code: x.systemCode, name: x.name, plan_type: x.examType, cost: x.cost }, { price: sell(x.cost, m.exam) }));
+    }
   });
   await run('betting', async () => {
-    for (const b of await rawBookmakers()) {
-      count('betting', await upsertItem('betting', '', b.id, { name: b.name, logo: b.logo }, { discount_pct: 100 + m.betting, cost_pct: 100, min_amount: 100, max_amount: 500000 }));
+    const list = await rawProviders(c, 'BETTING');
+    await hideAll('betting');
+    for (const b of list) {
+      count('betting', await upsertItem('betting', '', b.code, { name: b.name, logo: b.logo }, { discount_pct: 100 + m.betting, cost_pct: 100, min_amount: 100, max_amount: 500000 }));
     }
   });
   await run('cable', async () => {
-    for (const [i, cb] of CABLES.entries()) count('cable', await upsertItem('cable', '', cb.key, { name: cb.name }, { sort: i }));
+    // providers and their bouquets both come from WhogoPay's catalogue now
+    const [providers, plans] = await Promise.all([rawProviders(c, 'CABLE').catch(() => [] as Provider[]), rawCablePlans(c)]);
+    const list = providers.length ? providers : CABLES.map((x) => ({ code: x.key, name: x.name, logo: null }));
+    await hideAll('cable');
+    await hideAll('cable_plan');
+    for (const [i, cb] of list.entries()) count('cable', await upsertItem('cable', '', cb.code, { name: cb.name, ...(cb.logo ? { logo: cb.logo } : {}) }, { sort: i }));
+    for (const p of plans) {
+      count(
+        'cable',
+        await upsertItem('cable_plan', p.cable, p.code, { system_code: p.systemCode, name: p.name, cost: p.cost, validity: p.validity }, { price: sell(p.cost, m.cable), period: '1' })
+      );
+    }
   });
   return out;
 }
 
-/** Cable bouquets only come back when a smartcard is checked, so the admin imports them with any working card */
-export async function importCablePlans(cableRaw: any, iucRaw: any) {
-  const c = await getVtuConfig();
-  if (!c.apiKey) throw new VtuError('Add the WhogoPay API key first.');
-  const cable = str(cableRaw).toUpperCase() as CableKey;
-  if (!CABLES.some((x) => x.key === cable)) throw new VtuError('Choose DSTV, GOTV or STARTIMES.');
-  const iuc = digits(iucRaw);
-  if (!/^\d{6,15}$/.test(iuc)) throw new VtuError('Enter a working smartcard / IUC number to read the bouquets from.');
-  const card = await lookupSmartcard(c.apiKey, cable, iuc);
-  let added = 0;
-  let updated = 0;
-  for (const b of card.bouquets) {
-    const r = await upsertItem(
-      'cable_plan',
-      cable,
-      b.code,
-      { name: b.name, cost: b.cost, period: b.period },
-      { price: sell(b.cost, c.markups.cable), validity: `${Number(b.period) > 1 ? `${b.period} months` : '30 days'}` }
-    );
-    r === 'added' ? added++ : updated++;
-  }
-  return { added, updated, total: card.bouquets.length };
+/** Bouquets now come from WhogoPay's catalogue: refreshes the cable lists (no smartcard needed) */
+export async function importCablePlans(cableRaw: any, _iucRaw?: any) {
+  const cable = str(cableRaw).toUpperCase();
+  const r = await syncVtuItems('cable');
+  if (r.cable?.error) throw new VtuError(r.cable.error, 502);
+  const n = await queryRow<any>(`SELECT COUNT(*) AS n FROM vtu_items WHERE kind = 'cable_plan' AND parent = ? AND available = 1`, [cable]);
+  return { added: r.cable?.added || 0, updated: r.cable?.updated || 0, total: Number(n?.n || 0) };
 }
 
 /** Makes sure there is a price list the first time bills are used */
 async function ensureSeeded(c: VtuConfig) {
   await ensureVtuTables();
   const r = await queryRow<any>('SELECT COUNT(*) AS n FROM vtu_items');
-  if (Number(r?.n || 0) > 0 || !c.apiKey) return;
+  if (Number(r?.n || 0) > 0 || !credentialsReady(c)) return;
   try {
     await syncVtuItems();
   } catch (e) {
@@ -698,6 +903,7 @@ export async function adminSaveItem(input: any) {
   }
   if (input.validity !== undefined) f.validity = str(input.validity).slice(0, 40) || null;
   if (input.planType !== undefined) f.plan_type = str(input.planType).slice(0, 40) || null;
+  if (input.systemCode !== undefined) f.system_code = str(input.systemCode).slice(0, 80) || null;
   if (input.logo !== undefined) f.logo = logoUrl(input.logo);
   if (input.enabled !== undefined) f.enabled = input.enabled ? 1 : 0;
   if (input.sort !== undefined) f.sort = Math.floor(Number(input.sort)) || 0;
@@ -734,7 +940,9 @@ export async function adminSaveItem(input: any) {
     if (!parent) throw new VtuError('Choose the network.');
   } else if (kind === 'cable_plan') {
     parent = str(input.parent).toUpperCase();
-    if (!CABLES.some((x) => x.key === parent)) throw new VtuError('Choose DSTV, GOTV or STARTIMES.');
+    if (!CABLES.some((x) => x.key === parent) && !(await queryRow<any>(`SELECT id FROM vtu_items WHERE kind = 'cable' AND code = ?`, [parent]))) {
+      throw new VtuError('Choose the TV provider.');
+    }
   }
   if (!f.name) throw new VtuError('Enter a name.');
   const dup = await queryRow<any>('SELECT id FROM vtu_items WHERE kind = ? AND parent = ? AND code = ?', [kind, parent, code]);
@@ -799,7 +1007,7 @@ export async function adminBulkItems(kindRaw: any, input: any) {
 
 export async function getVtuCatalog(type: VtuType) {
   const c = await getVtuConfig();
-  if (!c.enabled || !c.apiKey) return { enabled: false };
+  if (!c.enabled || !credentialsReady(c)) return { enabled: false };
   await ensureSeeded(c);
   const amountProvider = (it: VtuItem) => {
     const [min, max] = rangeOf(it);
@@ -850,14 +1058,10 @@ export async function getVtuCatalog(type: VtuType) {
     }
     case 'exam': {
       const ex = await items('exam', { live: true });
-      let available: number | null = null;
-      try {
-        available = (await rawWaec(c.apiKey)).available;
-      } catch {}
       return {
         enabled: true,
         maxQty: 10,
-        exams: ex.filter((x) => Number(x.price) > 0).map((x) => ({ id: x.code, name: x.name, price: Number(x.price), available: x.code === 'WAEC' ? available : null })),
+        exams: ex.filter((x) => Number(x.price) > 0).map((x) => ({ id: x.code, name: x.name, price: Number(x.price), available: null })),
       };
     }
     case 'betting': {
@@ -881,54 +1085,29 @@ export async function validateMeter(input: { disco: any; meterNumber: any; meter
   const c = await requireKey();
   const disco = str(input.disco).toUpperCase();
   const meter = digits(input.meterNumber);
-  const meterType = lower(input.meterType) === 'postpaid' ? 'POSTPAID' : 'PREPAID';
+  const meterType = lower(input.meterType) === 'postpaid' ? 'postpaid' : 'prepaid';
   if (!(await liveItem('electricity', disco))) throw new VtuError('Choose your electricity company.');
   if (!/^\d{6,15}$/.test(meter)) throw new VtuError('Enter a valid meter number.');
-  const r: any = await wgOk(c.apiKey, 'POST', '/validate-electricity-meter-number-m-wgp-africa', { disco, meterNo: meter, type: meterType }, 'We could not find that meter.');
-  const d = r.data || {};
-  if (!str(d.customerName)) throw new VtuError('We could not find that meter. Check the number and company.', 404);
-  return {
-    name: str(d.customerName),
-    address: str(d.customerAddress) || null,
-    minimumPayable: num(d.minimumPayable) || null,
-    outstanding: num(d.outstadingAmount ?? d.outstandingAmount) || 0,
-  };
+  const r: any = await wgOk(c, 'POST', `${BILLS}/validate-meter`, { meter_number: meter, disco_code: disco, meter_type: meterType }, 'We could not find that meter.');
+  const name = str(r?.data?.customer_name);
+  if (!name) throw new VtuError('We could not find that meter. Check the number and company.', 404);
+  return { name, address: str(r?.data?.customer_address) || null, minimumPayable: num(r?.data?.minimum_payable) || null, outstanding: num(r?.data?.outstanding_amount) || 0 };
 }
 
-type Bouquet = { code: string; name: string; cost: number; period: string };
-
-async function lookupSmartcard(apiKey: string, cable: CableKey, card: string) {
-  let r: any;
-  if (cable === 'DSTV') {
-    r = await wgOk(apiKey, 'POST', '/validate-dstv-smartcard-m-wgp-africa', { type: 'DSTV', smartCardNo: card, request_id: newRequestId() }, 'We could not find that smartcard.');
-  } else if (cable === 'GOTV') {
-    r = await wgOk(apiKey, 'POST', '/validate-gotv-smartcard-m-wgp-africa', { serviceCode: 'V-TV', type: 'GOTV', smartCardNo: card, request_id: newRequestId() }, 'We could not find that smartcard.');
-  } else {
-    r = await wgOk(apiKey, 'POST', '/validate-startimes-iuc-m-wgp-africa', { serviceCode: 'V-TV', type: 'STARTIMES', smartCardNo: card }, 'We could not find that smartcard.');
-  }
-  const d = r.data || {};
-  const name = str(d.customerName);
+async function lookupSmartcard(c: VtuConfig, cable: string, card: string) {
+  const r: any = await wgOk(c, 'POST', `${BILLS}/validate-iuc`, { smartcard_number: card, provider_code: cable }, 'We could not find that smartcard.');
+  const name = str(r?.data?.customer_name);
   if (!name) throw new VtuError('We could not find that smartcard. Check the number and provider.', 404);
-  const list: any[] = Array.isArray(d.products) ? d.products : Array.isArray(d.product) ? d.product : [];
-  const bouquets: Bouquet[] = list
-    .map((p: any) => ({
-      code: str(p.code || p.name),
-      name: str(p.name || p.code),
-      cost: num(p.price ?? p.amount),
-      period: str(p.period ?? p.month ?? 1) || '1',
-    }))
-    .filter((p) => p.code && p.cost > 0);
-  return { name, bouquets };
+  return { name };
 }
 
 export async function validateIuc(input: { cable: any; iuc: any }) {
   const c = await requireKey();
-  const cable = str(input.cable).toUpperCase() as CableKey;
+  const cable = str(input.cable).toUpperCase();
   const iuc = digits(input.iuc);
-  if (!CABLES.some((x) => x.key === cable)) throw new VtuError('Choose your TV provider.');
   if (!/^\d{6,15}$/.test(iuc)) throw new VtuError('Enter a valid smartcard / IUC number.');
-  if (!(await liveItem('cable', cable))) throw new VtuError('This TV provider is not available right now.');
-  const r = await lookupSmartcard(c.apiKey, cable, iuc);
+  if (!(await liveItem('cable', cable))) throw new VtuError('Choose your TV provider.');
+  const r = await lookupSmartcard(c, cable, iuc);
   const plans = await items('cable_plan', { parent: cable, live: true });
   return {
     name: r.name,
@@ -936,24 +1115,33 @@ export async function validateIuc(input: { cable: any; iuc: any }) {
   };
 }
 
-async function lookupBetting(apiKey: string, biller: string, customerId: string) {
-  const r: any = await wgOk(apiKey, 'POST', '/betting/validate-customer', { serviceCode: 'BDV', type: 'BET', biller, customerId }, 'We could not find that betting account.');
-  const d = r.data || {};
-  const name = str(d.name || d.username);
+async function lookupBetting(c: VtuConfig, platform: string, customerId: string) {
+  const r: any = await wgOk(c, 'POST', `${BILLS}/validate-betting`, { customer_id: customerId, platform }, 'We could not find that betting account.');
+  const name = str(r?.data?.customer_name);
   if (!name) throw new VtuError('We could not find that betting account. Check the ID and platform.', 404);
-  if (d.canVend === false) throw new VtuError('This betting account cannot be funded right now.', 400);
-  return { name, reference: str(d.reference), min: num(d.minPayableAmount) || 100 };
+  return { name, min: num(r?.data?.minimum) || 100 };
 }
 
 export async function validateBetting(input: { bookmaker: any; customerId: any }) {
   const c = await requireKey();
   const it = await liveItem('betting', str(input.bookmaker));
-  const bm = it ? { id: it.code, name: it.name } : null;
   const customerId = str(input.customerId);
-  if (!bm) throw new VtuError('Choose your betting platform.');
+  if (!it) throw new VtuError('Choose your betting platform.');
   if (!/^[A-Za-z0-9_\-.@]{3,40}$/.test(customerId)) throw new VtuError('Enter a valid betting user ID.');
-  const r = await lookupBetting(c.apiKey, bm.name, customerId);
+  const r = await lookupBetting(c, it.code, customerId);
   return { name: r.name, min: r.min };
+}
+
+/** WhogoPay asks for this before every airtime / data purchase: is the number valid, and which network is it really on */
+async function checkPhone(c: VtuConfig, productType: 'AIRTIME' | 'DATA', phone: string): Promise<{ networkId: number | null }> {
+  try {
+    const r: any = await wgOk(c, 'POST', `${BILLS}/validate-phone`, { product_type: productType, phone }, 'Enter a valid phone number.');
+    if (r?.data?.valid === false) throw new VtuError('Enter a valid phone number.');
+    return { networkId: Number(r?.data?.network_id) || null };
+  } catch (e: any) {
+    if (e instanceof VtuError && (e.code === 'PHONE_INVALID' || e.code === 'PHONE_REQUIRED' || e.message === 'Enter a valid phone number.')) throw e;
+    return { networkId: null }; // lookup trouble must not block the purchase; WhogoPay validates again
+  }
 }
 
 /* ------------------------------ wallet ------------------------------ */
@@ -996,6 +1184,8 @@ async function refundVtu(orderId: number, status: VtuStatus, reason: string): Pr
 
 /* ------------------------------ buying ------------------------------ */
 
+type ProductType = 'AIRTIME' | 'DATA' | 'CABLE' | 'ELECTRICITY' | 'BETTING' | 'EDUCATION';
+
 interface Quote {
   type: VtuType;
   provider: string;
@@ -1007,10 +1197,10 @@ interface Quote {
   quantity: number;
   face: number;
   charge: number;
-  cost: number; // estimate; replaced by the balance change WhogoPay reports when available
+  cost: number; // estimate; replaced by the total WhogoPay reports
   customerName: string | null;
-  /** builds the WhogoPay call once our request_id is known */
-  call: (requestId: string) => { path: string; body: Record<string, any> };
+  /** WhogoPay v2 purchase body (our reference is added when sending) */
+  purchase: { product_type: ProductType; system_code: string; product_config: Record<string, any> };
 }
 
 async function quote(c: VtuConfig, input: any): Promise<Quote> {
@@ -1023,9 +1213,11 @@ async function quote(c: VtuConfig, input: any): Promise<Quote> {
     if (!/^0[789][01]\d{8}$/.test(phone)) throw new VtuError('Enter a valid 11-digit Nigerian phone number.');
     const netItem = await liveItem('airtime', String(Number(input.network)));
     if (!netItem) throw new VtuError('Choose a network.');
-    // WhogoPay wants its own network name (MTN, AIRTEL, GLO, 9MOBILE)
-    const wgName = (await rawNetworks(c.apiKey).catch(() => FALLBACK_NETWORKS)).find((n) => n.id === Number(netItem.code))?.name || netItem.name.toUpperCase();
+    // WhogoPay's own network name (MTN, GLO, 9MOBILE, AIRTEL)
+    const wgName = (await rawNetworks(c).catch(() => FALLBACK_NETWORKS)).find((n) => n.id === Number(netItem.code))?.name || netItem.name.toUpperCase();
     const net = { id: Number(netItem.code), name: netItem.name };
+    const detected = await checkPhone(c, type === 'airtime' ? 'AIRTIME' : 'DATA', phone);
+    const ported = detected.networkId !== null && detected.networkId !== net.id;
     if (type === 'airtime') {
       const amount = Math.floor(Number(input.amount));
       const [min, max] = rangeOf(netItem);
@@ -1034,13 +1226,17 @@ async function quote(c: VtuConfig, input: any): Promise<Quote> {
         type, provider: net.name, providerCode: String(net.id), target: phone, meterType: null, planCode: null,
         itemName: `${net.name} airtime ₦${amount.toLocaleString()} · ${phone}`, quantity: 1,
         face: amount, charge: amountCharge(netItem, amount), cost: amountCost(netItem, amount), customerName: null,
-        call: () => ({ path: '/airtime-vending', body: { phone_number: phone, network: wgName, amount: String(amount) } }),
+        purchase: {
+          product_type: 'AIRTIME',
+          system_code: wgName,
+          product_config: { mobile_number: phone, network_id: net.id, network: wgName, amount: String(amount), ported_number: ported, airtime_type: 'VTU' },
+        },
       };
     }
     const planItem = await liveItem('data', str(input.planId), String(net.id));
     if (!planItem || !(Number(planItem.price) > 0)) throw new VtuError('That data plan is no longer available. Pick another.', 404);
-    // still offered by WhogoPay, and never sold below what it costs us
-    const live = (await rawDataPlans(c.apiKey)).find((p) => p.code === planItem.code);
+    // still in WhogoPay's catalogue, and never sold below what it costs us
+    const live = (await rawDataPlans(c)).find((p) => p.code === planItem.code);
     if (!live || live.networkId !== net.id) throw new VtuError('That data plan is no longer available. Pick another.', 404);
     if (live.cost > Number(planItem.price)) {
       console.error('[VTU] data plan priced below cost', planItem.code, live.cost, planItem.price);
@@ -1050,111 +1246,108 @@ async function quote(c: VtuConfig, input: any): Promise<Quote> {
       type, provider: net.name, providerCode: String(net.id), target: phone, meterType: null, planCode: planItem.code,
       itemName: `${net.name} ${planItem.size || planItem.name}${planItem.planType ? ` (${planItem.planType})` : ''} · ${phone}`, quantity: 1,
       face: live.cost, charge: Number(planItem.price), cost: live.cost, customerName: null,
-      call: (rid) => ({ path: '/data-plan/vending', body: { billers_number: phone, billers_network_id: net.id, billers_product_id: planItem.code, billers_uniqueRef: rid } }),
+      purchase: {
+        product_type: 'DATA',
+        system_code: live.systemCode,
+        product_config: {
+          mobile_number: phone, network_id: net.id, network: wgName,
+          plan_name: live.name, plan_type: live.type, plan_size: live.size, plan_validity: live.validity || '', ported_number: ported,
+        },
+      },
     };
   }
 
   if (type === 'cable') {
-    const cable = str(input.cable).toUpperCase() as CableKey;
-    const meta = CABLES.find((x) => x.key === cable);
-    if (!meta) throw new VtuError('Choose your TV provider.');
+    const cable = str(input.cable).toUpperCase();
+    const cableItem = await liveItem('cable', cable);
+    if (!cableItem) throw new VtuError('Choose your TV provider.');
     const iuc = digits(input.iuc);
     if (!/^\d{6,15}$/.test(iuc)) throw new VtuError('Enter a valid smartcard / IUC number.');
     const planItem = await liveItem('cable_plan', str(input.planId), cable);
-    if (!planItem || !(Number(planItem.price) > 0) || !(await liveItem('cable', cable))) throw new VtuError('That bouquet is not available. Pick another.', 404);
-    // re-check the card on the server; use WhogoPay's live bouquet details when the card lists it
-    const card = await lookupSmartcard(c.apiKey, cable, iuc);
-    const liveB = card.bouquets.find((x) => x.code === planItem.code);
-    const b = liveB || { code: planItem.code, name: planItem.name, cost: Number(planItem.cost) || 0, period: planItem.period || '1' };
-    if (!(b.cost > 0)) throw new VtuError('That bouquet is not available for this smartcard. Pick another.', 404);
-    if (b.cost > Number(planItem.price)) {
-      console.error('[VTU] cable plan priced below cost', cable, planItem.code, b.cost, planItem.price);
+    if (!planItem || !(Number(planItem.price) > 0)) throw new VtuError('That bouquet is not available. Pick another.', 404);
+    const live = (await rawCablePlans(c)).find((p) => p.code === planItem.code && p.cable === cable);
+    if (!live) throw new VtuError('That bouquet is not available. Pick another.', 404);
+    if (live.cost > Number(planItem.price)) {
+      console.error('[VTU] cable plan priced below cost', cable, planItem.code, live.cost, planItem.price);
       throw new VtuError('This bouquet is being repriced. Please try again later.', 409);
     }
-    const call = (rid: string) => {
-      if (cable === 'DSTV') {
-        return {
-          path: '/dstv-payment-without-addon-m-wgp-africa',
-          body: { type: 'DSTV', smartCardNo: iuc, name: b.name, code: b.code, period: b.period, request_id: rid, hasAddon: 'False', amount: String(b.cost), packagename: b.name, customerName: card.name },
-        };
-      }
-      if (cable === 'GOTV') {
-        return {
-          path: '/payment-gotv-m-wgp-africa',
-          body: { serviceCode: 'P-TV', type: 'GOTV', smartCardNo: iuc, name: b.name, code: b.code, period: b.period, request_id: rid, amount: String(b.cost), packagename: b.name, customerName: card.name },
-        };
-      }
-      return { path: '/payment-startimes-m-wgp-africa', body: { serviceCode: 'P-TV', type: 'STARTIMES', smartCardNo: iuc, request_id: rid, price: b.cost, name: b.name } };
-    };
+    const card = await lookupSmartcard(c, cable, iuc); // re-check the card on the server
     return {
-      type, provider: meta.name, providerCode: cable, target: iuc, meterType: null, planCode: b.code,
-      itemName: `${meta.name} ${planItem.name} · ${iuc}`, quantity: 1, face: b.cost, charge: Number(planItem.price), cost: b.cost,
-      customerName: card.name, call,
+      type, provider: cableItem.name, providerCode: cable, target: iuc, meterType: null, planCode: planItem.code,
+      itemName: `${cableItem.name} ${planItem.name} · ${iuc}`, quantity: 1, face: live.cost, charge: Number(planItem.price), cost: live.cost,
+      customerName: card.name,
+      purchase: {
+        product_type: 'CABLE',
+        system_code: live.systemCode,
+        product_config: { network: cable, plan_name: live.name, plan_validity: live.validity, smartcard: iuc },
+      },
     };
   }
 
   if (type === 'electricity') {
     const meter = digits(input.meterNumber);
-    const meterType = lower(input.meterType) === 'postpaid' ? 'POSTPAID' : 'PREPAID';
+    const meterType = lower(input.meterType) === 'postpaid' ? 'postpaid' : 'prepaid';
     if (!/^\d{6,15}$/.test(meter)) throw new VtuError('Enter a valid meter number.');
     const amount = Math.floor(Number(input.amount));
     const dItem = await liveItem('electricity', str(input.disco).toUpperCase());
     if (!dItem) throw new VtuError('Choose your electricity company.');
     const [emin, emax] = rangeOf(dItem);
     if (!(amount >= emin && amount <= emax)) throw new VtuError(`Electricity amount must be between ₦${emin.toLocaleString()} and ₦${emax.toLocaleString()}.`);
-    const d = { code: dItem.code, name: dItem.name };
-    const phone = normalPhone(input.phone);
     return {
-      type, provider: d.name, providerCode: d.code, target: meter, meterType: meterType.toLowerCase(), planCode: null,
-      itemName: `${d.code} ${meterType.toLowerCase()} ₦${amount.toLocaleString()} · ${meter}`, quantity: 1,
+      type, provider: dItem.name, providerCode: dItem.code, target: meter, meterType, planCode: null,
+      itemName: `${dItem.code} ${meterType} ₦${amount.toLocaleString()} · ${meter}`, quantity: 1,
       face: amount, charge: amountCharge(dItem, amount), cost: amountCost(dItem, amount), customerName: str(input.customerName).slice(0, 160) || null,
-      call: (rid) => ({
-        path: '/purchase-electricity-m-wgp-africa',
-        body: { disco: d.code, meterNo: meter, type: meterType, amount: String(amount), phonenumber: /^0\d{10}$/.test(phone) ? phone : '', request_id: rid },
-      }),
+      purchase: {
+        product_type: 'ELECTRICITY',
+        system_code: dItem.code,
+        product_config: { meter_number: meter, meter_type: meterType, disco: dItem.code, amount: String(amount) },
+      },
     };
   }
 
   if (type === 'betting') {
     const bItem = await liveItem('betting', str(input.bookmaker));
     if (!bItem) throw new VtuError('Choose your betting platform.');
-    const bm = { id: bItem.code, name: bItem.name };
     const customerId = str(input.customerId);
     if (!/^[A-Za-z0-9_\-.@]{3,40}$/.test(customerId)) throw new VtuError('Enter a valid betting user ID.');
     const amount = Math.floor(Number(input.amount));
-    const acct = await lookupBetting(c.apiKey, bm.name, customerId);
+    const acct = await lookupBetting(c, bItem.code, customerId);
     const [bmin, bmax] = rangeOf(bItem);
     const lo = Math.max(bmin, acct.min);
     if (!(amount >= lo && amount <= bmax)) throw new VtuError(`Amount must be between ₦${lo.toLocaleString()} and ₦${bmax.toLocaleString()}.`);
     return {
-      type, provider: bm.name, providerCode: bm.id, target: customerId, meterType: null, planCode: null,
-      itemName: `${bm.name} top-up ₦${amount.toLocaleString()} · ${customerId}`, quantity: 1,
+      type, provider: bItem.name, providerCode: bItem.code, target: customerId, meterType: null, planCode: null,
+      itemName: `${bItem.name} top-up ₦${amount.toLocaleString()} · ${customerId}`, quantity: 1,
       face: amount, charge: amountCharge(bItem, amount), cost: amountCost(bItem, amount), customerName: acct.name,
-      call: (rid) => ({
-        path: '/betting/make-payment',
-        body: { serviceCode: 'BDP', reference: acct.reference, amount, customerId, name: acct.name, type: 'BET', biller: bm.name, request_id: rid },
-      }),
+      purchase: {
+        product_type: 'BETTING',
+        system_code: bItem.code,
+        product_config: { customer_id: customerId, amount: String(amount), platform: bItem.code },
+      },
     };
   }
 
-  // exam (WAEC result checker)
-  if (str(input.examId).toUpperCase() !== 'WAEC') throw new VtuError('Choose an exam.');
-  const exItem = await liveItem('exam', 'WAEC');
-  if (!exItem || !(Number(exItem.price) > 0)) throw new VtuError('WAEC PINs are not available right now.', 503);
-  const w = await rawWaec(c.apiKey);
-  if (!(w.cost > 0)) throw new VtuError('WAEC PINs are not available right now.', 503);
-  if (w.cost > Number(exItem.price)) {
-    console.error('[VTU] WAEC priced below cost', w.cost, exItem.price);
-    throw new VtuError('WAEC PINs are being repriced. Please try again later.', 409);
+  // exam PINs (WAEC, NECO, … from WhogoPay's EDUCATION plans)
+  const exItem = await liveItem('exam', str(input.examId));
+  if (!exItem || !(Number(exItem.price) > 0)) throw new VtuError('Choose an exam.');
+  const live = (await rawExams(c)).find((x) => x.code === exItem.code);
+  if (!live) throw new VtuError('These PINs are not available right now.', 503);
+  if (live.cost > Number(exItem.price)) {
+    console.error('[VTU] exam priced below cost', exItem.code, live.cost, exItem.price);
+    throw new VtuError('These PINs are being repriced. Please try again later.', 409);
   }
   const qty = Math.floor(Number(input.quantity) || 1);
   if (qty < 1 || qty > 10) throw new VtuError('You can buy 1 to 10 PINs at a time.');
-  if (w.available !== null && w.available < qty) throw new VtuError(`Only ${w.available} WAEC PIN(s) are available right now.`);
+  const phone = normalPhone(input.phone);
   return {
-    type, provider: 'WAEC', providerCode: 'WAEC', target: '', meterType: null, planCode: 'WAEC',
-    itemName: `WAEC Result Checker PIN × ${qty}`, quantity: qty, face: w.cost * qty, charge: Number(exItem.price) * qty, cost: w.cost * qty,
+    type, provider: live.examType || exItem.name, providerCode: exItem.code, target: '', meterType: null, planCode: exItem.code,
+    itemName: `${exItem.name} PIN × ${qty}`, quantity: qty, face: live.cost * qty, charge: Number(exItem.price) * qty, cost: live.cost * qty,
     customerName: null,
-    call: (rid) => ({ path: '/waec-result-checker-purchase-m-wgp-africa', body: { serviceCode: 'WAB', type: 'WAEC', amount: String(w.cost * qty), pinNo: String(qty), request_id: rid } }),
+    purchase: {
+      product_type: 'EDUCATION',
+      system_code: live.systemCode,
+      product_config: { exam_type: live.examType, quantity: qty, ...(/^0\d{10}$/.test(phone) ? { phone } : {}) },
+    },
   };
 }
 
@@ -1176,6 +1369,7 @@ function findValues(obj: any, keyRe: RegExp, depth = 0, out: any[] = []): any[] 
 }
 
 function extractToken(j: any): string | null {
+  if (str(j?.data?.token)) return str(j.data.token).slice(0, 255);
   const v = findValues(j, /^(token|tokens|purchased_?token|meter_?token|std_?token|creditToken|mainToken|Token)$/i).map(str).find((s) => /\d{4}/.test(s));
   if (v) return v.slice(0, 255);
   // some providers put it only in the message: "Token: 1234-5678-…"
@@ -1184,6 +1378,12 @@ function extractToken(j: any): string | null {
 }
 
 function extractPins(j: any): string[] {
+  const direct = j?.data?.pins;
+  if (Array.isArray(direct) && direct.length) {
+    return direct
+      .map((p: any) => (typeof p === 'object' && p ? [str(p.pin ?? p.code ?? p.value), p.serial ? `(Serial ${str(p.serial)})` : ''].filter(Boolean).join(' ') : str(p)))
+      .filter(Boolean);
+  }
   const out = new Set<string>();
   for (const v of findValues(j, /^(pin|pins|pin_?code|pinCode|serial_?pin|cards?)$/i)) {
     for (const s of String(v).split(/[\n,;|]+/)) if (/\d{4,}/.test(s)) out.add(s.trim());
@@ -1198,12 +1398,15 @@ function extractPins(j: any): string[] {
 }
 
 function extractRef(j: any): string | null {
+  if (j?.data?.transaction_id !== undefined && j?.data?.transaction_id !== null) return str(j.data.transaction_id).slice(0, 120);
   const v = findValues(j, /^(ref|reference|TransRef|transId|trx|ext_ref|transaction_?id|paymentReference)$/i).map(str).find(Boolean);
   return v ? v.slice(0, 120) : null;
 }
 
 /** WhogoPay reports wallet before/after on some services — the difference is what it really charged us */
 function extractCost(j: any): number | null {
+  const total = num(j?.data?.total);
+  if (total > 0) return round2(total); // v2: what WhogoPay took from our wallet (face - discount + charge)
   const c = j?.content;
   if (!c) return null;
   const before = num(c.previous_balance);
@@ -1252,11 +1455,12 @@ export async function purchaseVtu(username: string, input: any) {
     return id;
   });
 
-  // 2. Pay WhogoPay
-  const { path, body } = q.call(requestId);
+  // 2. Pay WhogoPay (our request_id is the reference = their idempotency key)
+  const path = `${BILLS}/purchase`;
+  const body = { reference: requestId, ...q.purchase };
   let r: WgReply;
   try {
-    r = await wg(c.apiKey, 'POST', path, body, 90000);
+    r = await wg(c, 'POST', path, body, 90000);
   } catch (err: any) {
     // timeout / network: we don't know if WhogoPay delivered → admin review
     await execute(`UPDATE vtu_orders SET status = 'review', error = ? WHERE id = ?`, [`${err?.code || 'NETWORK'}: ${err?.message || ''}`.slice(0, 255), orderId]);
@@ -1265,7 +1469,7 @@ export async function purchaseVtu(username: string, input: any) {
   }
 
   const v = verdict(r.json);
-  const msg = messageOf(r.json);
+  const msg = codeText(r.json) || messageOf(r.json);
   const safeRaw = (r.json ? JSON.stringify(r.json) : r.text).slice(0, 4000);
   const token = q.type === 'electricity' ? extractToken(r.json) : null;
   const pins = q.type === 'exam' ? extractPins(r.json) : [];
@@ -1349,7 +1553,7 @@ function peekLogo(type: string, code: string | null | undefined): string | null 
   const get = (k: string) => (cache.get(k)?.data as any[] | undefined) || [];
   if (type === 'airtime' || type === 'data') return get('networks').find((n: any) => String(n.id) === String(code))?.logo || null;
   if (type === 'electricity') return get('discos').find((d: any) => d.code === code)?.logo || null;
-  if (type === 'betting') return get('betting').find((b: any) => b.id === code)?.logo || null;
+  if (type === 'betting') return get('providers-BETTING').find((b: any) => b.code === code)?.logo || null;
   return null;
 }
 
@@ -1409,7 +1613,7 @@ export async function vtuSummaryForUser(username: string) {
  */
 export async function getVtuPublicCatalog() {
   const c = await getVtuConfig();
-  if (!c.enabled || !c.apiKey) return { connected: false, items: [] as any[] };
+  if (!c.enabled || !credentialsReady(c)) return { connected: false, items: [] as any[] };
   await ensureSeeded(c);
   const [nets, plans, discos, cables, cablePlans, exams, books] = await Promise.all([
     items('airtime', { live: true }),
@@ -1508,4 +1712,87 @@ export async function adminResolveVtu(id: number, resolution: 'refund' | 'comple
     if (Number(o.refunded)) throw new VtuError('A refunded payment cannot be completed.');
     await execute(`UPDATE vtu_orders SET status = 'completed' WHERE id = ?`, [id]);
   }
+}
+
+/* ------------------------------ status: requery + webhook ------------------------------ */
+
+const SUCCESS_WORDS = new Set(['success', 'successful', 'completed', 'delivered']);
+const FAILED_WORDS = new Set(['failed', 'fail', 'reversed', 'declined', 'cancelled', 'canceled', 'refunded']);
+
+/** Apply a final WhogoPay result to an order we are still waiting on. Returns what happened. */
+async function settleVtuOrder(o: any, state: string, extra: { token?: string | null; pins?: string[]; reason?: string; raw?: string }) {
+  const s = lower(state);
+  const open = ['processing', 'pending', 'review'].includes(String(o.status));
+  if (SUCCESS_WORDS.has(s)) {
+    if (Number(o.refunded)) {
+      // delivered after we refunded: the admin must decide (the user got both)
+      await execute(`UPDATE vtu_orders SET error = ? WHERE id = ?`, ['WhogoPay reports SUCCESS after this order was refunded: check it', o.id]);
+      console.error('[VTU] success after refund', o.id);
+      return 'success_after_refund';
+    }
+    await execute(
+      `UPDATE vtu_orders SET status = 'completed', token = COALESCE(?, token), pins = COALESCE(?, pins), raw = COALESCE(?, raw), error = NULL WHERE id = ?`,
+      [extra.token || null, extra.pins && extra.pins.length ? JSON.stringify(extra.pins) : null, extra.raw || null, o.id]
+    );
+    return 'completed';
+  }
+  if (FAILED_WORDS.has(s)) {
+    if (!open) return 'ignored';
+    await refundVtu(Number(o.id), 'failed', extra.reason || 'Failed at the provider');
+    return 'refunded';
+  }
+  if (open && o.status !== 'pending') await execute(`UPDATE vtu_orders SET status = 'pending' WHERE id = ? AND status IN ('processing','review')`, [o.id]);
+  return 'pending';
+}
+
+/** Admin "Re-check": asks WhogoPay for the latest status (requery, then status) and applies it */
+export async function recheckVtuOrder(id: number) {
+  const c = await getVtuConfig();
+  if (!credentialsReady(c)) throw new VtuError('Add the WhogoPay API credentials first.');
+  const o = await queryRow<any>('SELECT * FROM vtu_orders WHERE id = ?', [id]);
+  if (!o) throw new VtuError('Payment not found.', 404);
+  if (!o.request_id) throw new VtuError('This payment has no WhogoPay reference.');
+  try {
+    await wg(c, 'POST', `${BILLS}/requery`, { reference: o.request_id }); // forces a fresh upstream check
+  } catch {}
+  const r: any = await wgOk(c, 'GET', `${BILLS}/status?reference=${encodeURIComponent(o.request_id)}`, undefined, 'WhogoPay has no payment with this reference.');
+  const state = str(r?.data?.status);
+  const result = await settleVtuOrder(o, state, { reason: 'Failed at the provider (re-check)' });
+  return { state: state || 'UNKNOWN', result };
+}
+
+/**
+ * BILL_PAYMENT_EVENT webhook. X-Signature = sha256_hex(app_id + signing_key + raw_body).
+ * Returns false when the signature is wrong.
+ */
+export async function handleVtuWebhook(raw: string, headers: Headers): Promise<{ ok: boolean; result?: string }> {
+  const c = await getVtuConfig();
+  if (!c.webhookKey || !c.appId) return { ok: false };
+  const appId = str(headers.get('x-app-id'));
+  const got = str(headers.get('x-signature')).toLowerCase();
+  const want = crypto.createHash('sha256').update(`${c.appId}${c.webhookKey}${raw}`).digest('hex');
+  if (appId !== c.appId || got.length !== want.length || !crypto.timingSafeEqual(Buffer.from(got), Buffer.from(want))) return { ok: false };
+
+  let j: any;
+  try {
+    j = JSON.parse(raw);
+  } catch {
+    return { ok: true, result: 'bad_json' };
+  }
+  const d = j?.data || {};
+  const ref = str(d.reference);
+  if (!ref) return { ok: true, result: 'no_reference' };
+  const o = await queryRow<any>('SELECT * FROM vtu_orders WHERE request_id = ? OR provider_ref = ? ORDER BY id DESC LIMIT 1', [ref, ref]);
+  if (!o) {
+    console.warn('[VTU webhook] unknown reference', ref);
+    return { ok: true, result: 'unknown_reference' };
+  }
+  const ev = str(d.event_type).split('.').pop() || str(d.status);
+  const result = await settleVtuOrder(o, ev, {
+    token: str(d.token) || null,
+    pins: extractPins({ data: { pins: d.pins } }),
+    reason: str(d.reason) || undefined,
+    raw: raw.slice(0, 4000),
+  });
+  return { ok: true, result };
 }
