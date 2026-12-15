@@ -271,6 +271,25 @@ function moneyFields(o: any, prefix = '', out: { path: string; example: string }
   return out;
 }
 
+/**
+ * Sujan's price in naira. Sujan sends `price_minor` in kobo (400000 = ₦4,000.00) with `currency: "NGN"`;
+ * any field ending in `_minor` is treated as kobo. Other currencies are not sold (price 0).
+ */
+function sujanPrice(p: any, priceField: string): number | undefined {
+  const cur = String(p?.currency ?? 'NGN').toUpperCase();
+  if (cur && cur !== 'NGN') return undefined;
+  const fromField = (f: string) => {
+    const v = money(pick(p, f));
+    return v === undefined ? undefined : /_minor$|_kobo$/i.test(f) ? v / 100 : v;
+  };
+  if (priceField) return fromField(priceField);
+  for (const f of ['price_minor', 'amount_minor', 'price_kobo', ...PRICE_KEYS]) {
+    const v = fromField(f);
+    if (v !== undefined) return v;
+  }
+  return undefined;
+}
+
 function normaliseProduct(p: any, priceField = ''): CfLogProduct | null {
   const id = p?.id ?? p?.product_id ?? p?.sku;
   if (id === undefined || id === null || id === '') return null;
@@ -283,12 +302,12 @@ function normaliseProduct(p: any, priceField = ''): CfLogProduct | null {
     name: String(p.name ?? p.title ?? p.product_name ?? `Product ${id}`),
     description: p.description ?? p.details ?? undefined,
     // the admin's chosen field wins; otherwise the first price-like field we recognise
-    price: (priceField ? money(pick(p, priceField)) : PRICE_KEYS.map((k) => money(p[k])).find((x) => x !== undefined)) ?? 0,
+    price: Math.round((sujanPrice(p, priceField) ?? 0) * 100) / 100,
     stock: stock ?? -1, // -1 = untracked
     in_stock: inStock,
     min: Math.max(1, num(p.min, p.min_quantity, p.min_qty) ?? 1),
     max: Math.max(1, num(p.max, p.max_quantity, p.max_qty) ?? (stock !== undefined ? Math.max(1, stock) : 20)),
-    priceDebug: (priceField ? money(pick(p, priceField)) !== undefined : PRICE_KEYS.some((k) => money(p[k]) !== undefined))
+    priceDebug: sujanPrice(p, priceField) !== undefined
       ? undefined
       : Object.entries(p)
           .filter(([k]) => /price|cost|amount|rate|naira|ngn/i.test(k))
@@ -355,7 +374,13 @@ export const logsApi = {
     const sample = (Array.isArray(list) ? list : []).slice(0, 3);
     const seen = new Set<string>();
     const fields = sample.flatMap((p) => moneyFields(p)).filter((f) => (seen.has(f.path) ? false : (seen.add(f.path), true)));
-    return { sample, fields, detected: PRICE_KEYS.find((k) => sample[0] && money(sample[0][k]) !== undefined) || null };
+    const detected = ['price_minor', 'amount_minor', 'price_kobo', ...PRICE_KEYS].find((k) => sample[0] && money(sample[0][k]) !== undefined) || null;
+    return {
+      sample,
+      // show kobo fields in naira so the admin sees the real price
+      fields: fields.map((f) => (/_minor$|_kobo$/i.test(f.path) ? { ...f, example: `₦${(Number(f.example) / 100).toLocaleString('en-NG')} (sent as ${f.example} kobo)` } : f)),
+      detected,
+    };
   },
 
   /** Live stock for one product (-1 when the API doesn't say). */

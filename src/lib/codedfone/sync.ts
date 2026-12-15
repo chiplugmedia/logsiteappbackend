@@ -39,7 +39,7 @@ export async function getCfSettings(): Promise<CfSettings> {
     logs_api_key: row?.logs_api_key || process.env.CODEDFONE_LOGS_KEY || '',
     smm_api_key: row?.smm_api_key || process.env.CODEDFONE_SMM_KEY || '',
     numbers_markup: Number(row?.numbers_markup ?? 20),
-    logs_markup: Number(row?.logs_markup ?? 20),
+    logs_markup: Number(row?.logs_markup ?? 5),
     logs_price_field: String(row?.logs_price_field || ''),
     smm_markup: Number(row?.smm_markup ?? 20),
     auto_sync: Number(row?.auto_sync ?? 1) === 1,

@@ -16,7 +16,7 @@ export const CODEDFONE_TABLES: string[] = [
     \`logs_api_key\` VARCHAR(255) NULL,
     \`smm_api_key\` VARCHAR(255) NULL,
     \`numbers_markup\` DECIMAL(6,2) NOT NULL DEFAULT 20.00,
-    \`logs_markup\` DECIMAL(6,2) NOT NULL DEFAULT 20.00,
+    \`logs_markup\` DECIMAL(6,2) NOT NULL DEFAULT 5.00,
     \`smm_markup\` DECIMAL(6,2) NOT NULL DEFAULT 20.00,
     \`auto_sync\` TINYINT(1) NOT NULL DEFAULT 1,
     \`sync_interval_minutes\` INT NOT NULL DEFAULT 60,
@@ -152,5 +152,12 @@ export async function ensureCodedfoneTables(): Promise<void> {
       if (err?.code !== 'ER_DUP_FIELDNAME') throw err;
     }
   }
+  // One time only: Buy Accounts markup moves from the old 20% default to 5%
+  try {
+    await execute('ALTER TABLE `cf_settings` ADD COLUMN `logs_markup_v2` TINYINT(1) NOT NULL DEFAULT 0');
+  } catch (err: any) {
+    if (err?.code !== 'ER_DUP_FIELDNAME') throw err;
+  }
+  await execute('UPDATE cf_settings SET logs_markup = 5, logs_markup_v2 = 1 WHERE logs_markup_v2 = 0');
   ensured = true;
 }
