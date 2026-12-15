@@ -276,6 +276,7 @@ async function syncLogs(settings: CfSettings) {
         trunc(p.category, 160),
         trunc(p.name, 255),
         p.description ? String(p.description) : null,
+        p.icon ? trunc(p.icon, 500) : null,
         cost,
         sellPrice(cost, settings.logs_markup),
         Number.isFinite(Number(p.stock)) ? Number(p.stock) : 0,
@@ -288,8 +289,8 @@ async function syncLogs(settings: CfSettings) {
     });
   await bulkUpsert(
     'cf_log_products',
-    ['sku', 'category', 'name', 'description', 'cost', 'price', 'stock', 'in_stock', 'min_qty', 'max_qty', 'is_available', 'synced_at'],
-    ['category', 'name', 'description', 'cost', 'price', 'stock', 'in_stock', 'min_qty', 'max_qty', 'is_available', 'synced_at'],
+    ['sku', 'category', 'name', 'description', 'icon_url', 'cost', 'price', 'stock', 'in_stock', 'min_qty', 'max_qty', 'is_available', 'synced_at'],
+    ['category', 'name', 'description', 'icon_url', 'cost', 'price', 'stock', 'in_stock', 'min_qty', 'max_qty', 'is_available', 'synced_at'],
     rows
   );
   const gone = await execute(

@@ -172,6 +172,8 @@ export interface CfLogProduct {
   in_stock: boolean;
   min: number;
   max: number;
+  /** product / platform / category image from Sujan (https URL), if any */
+  icon?: string;
   /** when no price was found: the raw fields that looked price-like (for the sync report) */
   priceDebug?: string;
 }
@@ -290,6 +292,27 @@ function sujanPrice(p: any, priceField: string): number | undefined {
   return undefined;
 }
 
+/** Sujan site that relative image paths ("/storage/…") are served from */
+const SUJAN_ASSETS = (process.env.SUJAN_ASSET_BASE_URL || 'https://sujandepartment.com').replace(/\/+$/, '');
+const ICON_KEYS = ['icon', 'icon_url', 'image', 'image_url', 'logo', 'logo_url', 'thumbnail', 'thumbnail_url', 'photo', 'avatar'];
+
+/** The product's own image, else its platform's, else its category's: https only */
+function sujanIcon(p: any): string | undefined {
+  for (const src of [p, p?.platform, p?.category]) {
+    if (!src || typeof src !== 'object') continue;
+    for (const k of ICON_KEYS) {
+      let v = src[k];
+      if (v && typeof v === 'object') v = v.url ?? v.src ?? v.path;
+      if (typeof v !== 'string' || !v.trim()) continue;
+      v = v.trim();
+      if (v.startsWith('//')) v = `https:${v}`;
+      else if (v.startsWith('/')) v = `${SUJAN_ASSETS}${v}`;
+      if (/^https:\/\/[^\s"'<>]+$/i.test(v) && v.length <= 500) return v;
+    }
+  }
+  return undefined;
+}
+
 function normaliseProduct(p: any, priceField = ''): CfLogProduct | null {
   const id = p?.id ?? p?.product_id ?? p?.sku;
   if (id === undefined || id === null || id === '') return null;
@@ -301,6 +324,7 @@ function normaliseProduct(p: any, priceField = ''): CfLogProduct | null {
     category: String((cat && typeof cat === 'object' ? cat.name ?? cat.title : cat) || 'Accounts'),
     name: String(p.name ?? p.title ?? p.product_name ?? `Product ${id}`),
     description: p.description ?? p.details ?? undefined,
+    icon: sujanIcon(p),
     // the admin's chosen field wins; otherwise the first price-like field we recognise
     price: Math.round((sujanPrice(p, priceField) ?? 0) * 100) / 100,
     stock: stock ?? -1, // -1 = untracked

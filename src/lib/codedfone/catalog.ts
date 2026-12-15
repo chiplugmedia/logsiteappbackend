@@ -78,7 +78,7 @@ export async function numberCountries(service: string) {
 export async function accountProducts() {
   await ensureCodedfoneTables();
   const rows = await query<any>(
-    `SELECT sku, category, name, LEFT(COALESCE(description, ''), 600) AS description,
+    `SELECT sku, category, name, LEFT(COALESCE(description, ''), 600) AS description, icon_url,
             COALESCE(custom_price, price) AS price, stock, in_stock, min_qty, max_qty
        FROM cf_log_products
       WHERE is_active = 1 AND is_available = 1 AND (COALESCE(custom_price, price)) > 0
@@ -95,6 +95,8 @@ export async function accountProducts() {
     min: Number(r.min_qty) || 1,
     max: Number(r.max_qty) || 1,
     platform: detectPlatform(r.category, r.name),
+    /** Sujan's own image for this product (or its platform/category), when it sends one */
+    icon: r.icon_url || null,
   }));
 }
 
