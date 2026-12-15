@@ -257,7 +257,21 @@ const PRICE_KEYS = [
   'price_per_unit', 'amount', 'cost', 'cost_price', 'unit_cost', 'rate',
 ];
 
-function normaliseProduct(p: any): CfLogProduct | null {
+/** Read "a.b.c" out of an object */
+const pick = (o: any, path: string) => path.split('.').reduce((v, k) => (v && typeof v === 'object' ? v[k] : undefined), o);
+
+/** Every leaf field of a product that looks like money, as "path" → example (for the admin's price-field picker) */
+function moneyFields(o: any, prefix = '', out: { path: string; example: string }[] = [], depth = 0) {
+  if (!o || typeof o !== 'object' || depth > 3) return out;
+  for (const [k, v] of Object.entries(o)) {
+    const path = prefix ? `${prefix}.${k}` : k;
+    if (v && typeof v === 'object' && !Array.isArray(v)) moneyFields(v, path, out, depth + 1);
+    else if (money(v) !== undefined && !/(^|\.)(id|product_id|stock|quantity|min|max|min_quantity|max_quantity|sold|count)$/i.test(path)) out.push({ path, example: String(v) });
+  }
+  return out;
+}
+
+function normaliseProduct(p: any, priceField = ''): CfLogProduct | null {
   const id = p?.id ?? p?.product_id ?? p?.sku;
   if (id === undefined || id === null || id === '') return null;
   const cat = p.category ?? p.platform ?? p.group ?? p.type;
@@ -268,12 +282,13 @@ function normaliseProduct(p: any): CfLogProduct | null {
     category: String((cat && typeof cat === 'object' ? cat.name ?? cat.title : cat) || 'Accounts'),
     name: String(p.name ?? p.title ?? p.product_name ?? `Product ${id}`),
     description: p.description ?? p.details ?? undefined,
-    price: PRICE_KEYS.map((k) => money(p[k])).find((x) => x !== undefined) ?? 0,
+    // the admin's chosen field wins; otherwise the first price-like field we recognise
+    price: (priceField ? money(pick(p, priceField)) : PRICE_KEYS.map((k) => money(p[k])).find((x) => x !== undefined)) ?? 0,
     stock: stock ?? -1, // -1 = untracked
     in_stock: inStock,
     min: Math.max(1, num(p.min, p.min_quantity, p.min_qty) ?? 1),
     max: Math.max(1, num(p.max, p.max_quantity, p.max_qty) ?? (stock !== undefined ? Math.max(1, stock) : 20)),
-    priceDebug: PRICE_KEYS.some((k) => money(p[k]) !== undefined)
+    priceDebug: (priceField ? money(pick(p, priceField)) !== undefined : PRICE_KEYS.some((k) => money(p[k]) !== undefined))
       ? undefined
       : Object.entries(p)
           .filter(([k]) => /price|cost|amount|rate|naira|ngn/i.test(k))
@@ -322,14 +337,25 @@ export const logsApi = {
   },
 
   /** One page of the catalog, normalised (the API may or may not paginate). */
-  async getProducts(key: string, page: number, limit = 500) {
+  async getProducts(key: string, page: number, limit = 500, priceField = '') {
     const d = await sujanRequest(key, 'GET', `/reseller/v1/products?page=${page}&limit=${limit}&per_page=${limit}`);
     const body = unwrap(d);
     const list: any[] = Array.isArray(body) ? body : body?.products ?? body?.items ?? body?.data ?? [];
     const meta = d?.meta ?? d?.pagination ?? body?.meta ?? body?.pagination ?? d ?? {};
     const pages = num(meta.last_page, meta.total_pages, meta.pages, meta.page_count) ?? 1;
-    const products = (Array.isArray(list) ? list : []).map(normaliseProduct).filter(Boolean) as CfLogProduct[];
+    const products = (Array.isArray(list) ? list : []).map((p) => normaliseProduct(p, priceField)).filter(Boolean) as CfLogProduct[];
     return { products, page, pages, total: num(meta.total) ?? products.length, complete: true as boolean };
+  },
+
+  /** First few products exactly as Sujan sends them, plus the fields that could be the price (admin preview). */
+  async previewProducts(key: string) {
+    const d = await sujanRequest(key, 'GET', `/reseller/v1/products?page=1&limit=3&per_page=3`);
+    const body = unwrap(d);
+    const list: any[] = Array.isArray(body) ? body : body?.products ?? body?.items ?? body?.data ?? [];
+    const sample = (Array.isArray(list) ? list : []).slice(0, 3);
+    const seen = new Set<string>();
+    const fields = sample.flatMap((p) => moneyFields(p)).filter((f) => (seen.has(f.path) ? false : (seen.add(f.path), true)));
+    return { sample, fields, detected: PRICE_KEYS.find((k) => sample[0] && money(sample[0][k]) !== undefined) || null };
   },
 
   /** Live stock for one product (-1 when the API doesn't say). */

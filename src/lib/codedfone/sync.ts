@@ -8,6 +8,8 @@ export interface CfSettings {
   smm_api_key: string;
   numbers_markup: number;
   logs_markup: number;
+  /** Sujan product field that holds the price (e.g. "price" or "pricing.amount"); '' = detect */
+  logs_price_field: string;
   smm_markup: number;
   auto_sync: boolean;
   sync_interval_minutes: number;
@@ -38,6 +40,7 @@ export async function getCfSettings(): Promise<CfSettings> {
     smm_api_key: row?.smm_api_key || process.env.CODEDFONE_SMM_KEY || '',
     numbers_markup: Number(row?.numbers_markup ?? 20),
     logs_markup: Number(row?.logs_markup ?? 20),
+    logs_price_field: String(row?.logs_price_field || ''),
     smm_markup: Number(row?.smm_markup ?? 20),
     auto_sync: Number(row?.auto_sync ?? 1) === 1,
     sync_interval_minutes: Number(row?.sync_interval_minutes ?? 60),
@@ -220,14 +223,14 @@ async function syncNumbers(settings: CfSettings): Promise<Omit<SyncResult, 'prod
   };
 }
 
-async function fetchAllLogProducts(key: string): Promise<CfLogProduct[]> {
+async function fetchAllLogProducts(key: string, priceField = ''): Promise<CfLogProduct[]> {
   for (let attempt = 0; attempt < 4; attempt++) {
     const all: CfLogProduct[] = [];
     let page = 1;
     let pages = 1;
     let incomplete = false;
     do {
-      const d = await logsApi.getProducts(key, page, 500);
+      const d = await logsApi.getProducts(key, page, 500, priceField);
       if (d.complete === false) {
         incomplete = true;
         break;
@@ -251,7 +254,7 @@ export function isUsNumberProduct(category: string, name: string): boolean {
 
 async function syncLogs(settings: CfSettings) {
   const now = mysqlNow();
-  const all = await fetchAllLogProducts(settings.logs_api_key);
+  const all = await fetchAllLogProducts(settings.logs_api_key, settings.logs_price_field);
   const products = all.filter((p) => !isUsNumberProduct(p?.category || '', p?.name || ''));
   const excluded = all.length - products.length;
   if (excluded) {

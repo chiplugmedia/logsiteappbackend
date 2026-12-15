@@ -129,6 +129,7 @@ export const CODEDFONE_TABLES: string[] = [
 
 /** Columns added after the first release — applied with ALTER, ignoring "already exists". */
 export const CODEDFONE_ALTERS: string[] = [
+  "ALTER TABLE `cf_settings` ADD COLUMN `logs_price_field` VARCHAR(80) NULL AFTER `logs_markup`",
   "ALTER TABLE `cf_orders` ADD COLUMN `refund_amount` DECIMAL(14,2) NOT NULL DEFAULT 0 AFTER `refunded`",
   "ALTER TABLE `cf_orders` ADD COLUMN `start_count` INT NULL AFTER `credentials`",
   "ALTER TABLE `cf_orders` ADD COLUMN `remains` INT NULL AFTER `start_count`",

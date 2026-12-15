@@ -38,6 +38,7 @@ export async function GET() {
         smm_api_key: mask(s.smm_api_key),
         numbers_markup: s.numbers_markup,
         logs_markup: s.logs_markup,
+        logs_price_field: s.logs_price_field,
         smm_markup: s.smm_markup,
         auto_sync: s.auto_sync,
         sync_interval_minutes: s.sync_interval_minutes,
@@ -99,6 +100,12 @@ export async function POST(req: NextRequest) {
           sets.push(`${p}_markup = ?`);
           params.push(n);
         }
+      }
+      if (body.logs_price_field !== undefined) {
+        const f = String(body.logs_price_field || '').trim();
+        if (f && !/^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+){0,3}$/.test(f)) return errorResponse('That price field name is not valid.', 400);
+        sets.push('logs_price_field = ?');
+        params.push(f || null);
       }
       if (body.auto_sync !== undefined) {
         sets.push('auto_sync = ?');
@@ -190,7 +197,19 @@ export async function POST(req: NextRequest) {
       return successResponse({ data: balances, balances });
     }
 
-    if (action === 'toggle') {
+    // Buy Accounts: show the first products exactly as Sujan sends them, to pick the price field
+    if (action === 'previewLogs') {
+      const s = await getCfSettings();
+      if (!s.logs_api_key) return errorResponse('Add your Sujan Department API key first.', 400);
+      try {
+        const preview = await logsApi.previewProducts(s.logs_api_key);
+        return successResponse({ preview, priceField: s.logs_price_field || null });
+      } catch (e: any) {
+        return errorResponse(e?.message || e?.code || 'Could not reach Sujan Department.', 502);
+      }
+    }
+
+        if (action === 'toggle') {
       const map: Record<string, { table: string; key: string }> = {
         countries: { table: 'cf_countries', key: 'id' },
         numbers: { table: 'cf_number_services', key: 'id' },
