@@ -22,7 +22,7 @@ export const dynamic = 'force-dynamic';
 export const maxDuration = 120;
 
 /**
- * Trendeve reseller API v1 (JSON). Auth: `Authorization: Bearer tdv_live_…`
+ * Logtek reseller API v1 (JSON). Auth: `Authorization: Bearer ltk_live_…`
  *
  *   GET  /api/v1/balance
  *   GET  /api/v1/boost/categories

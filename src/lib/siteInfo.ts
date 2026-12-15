@@ -3,9 +3,9 @@ import { queryRow } from '@/lib/db';
 /* Public site identity, set in Admin → Settings → Site Settings (sitedetails table).
    Only the public fields — never the payment keys stored in the same row. */
 
-export const DEFAULT_SITE_NAME = 'Trendeve';
+export const DEFAULT_SITE_NAME = 'Logtek';
 /** Names left over from the old site; treated as "not set" */
-const LEGACY_NAMES = new Set(['emmmar motors', 'emmmar motors company limited']);
+const LEGACY_NAMES = new Set(['emmmar motors', 'emmmar motors company limited', 'trendeve']);
 
 /** tagline = "Customer Support 1" (sitetag), phone = "Customer Support 2" (sitedesc) in Admin → Settings */
 export type SiteInfo = { name: string; tagline: string; phone: string };

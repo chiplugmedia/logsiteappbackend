@@ -153,7 +153,7 @@ const MONO = `'SFMono-Regular', Menlo, Consolas, 'Courier New', monospace`;
 
 const appUrl = () => (process.env.NEXT_PUBLIC_APP_URL || 'https://logtekstore.shop').replace(/\/+$/, '');
 
-/** The uploaded dark-mode logo (Admin → Settings → Branding) when there is one, else the built-in Trendeve logo. */
+/** The uploaded dark-mode logo (Admin → Settings → Branding) when there is one, else the built-in Logtek logo (all-white, for the orange header). */
 async function emailLogoUrl(siteName: string): Promise<string | null> {
   try {
     const api = (process.env.NEXT_PUBLIC_API_URL || '').replace(/\/+$/, '');
@@ -165,8 +165,8 @@ async function emailLogoUrl(siteName: string): Promise<string | null> {
   } catch {
     /* fall through to the default */
   }
-  // The built-in image says "Trendeve" — don't show it if the site has been renamed
-  return siteName.toLowerCase() === 'trendeve' ? `${appUrl()}/brand/trendeve-logo-dark.png` : null;
+  // The built-in image says "Logtek" — don't show it if the site has been renamed
+  return siteName.toLowerCase() === 'logtek' ? `${appUrl()}/brand/logtek-logo-white.png` : null;
 }
 
 /** User text → safe HTML (keeps line breaks) */

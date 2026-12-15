@@ -3,6 +3,7 @@ import { queryRow } from '@/lib/db';
 import { sendMail } from '@/lib/email';
 import { requireAuth, successResponse, errorResponse } from '@/lib/session';
 import { BachsError, creditBachsDeposit, getCheckoutSession } from '@/lib/bachs';
+import { getDsocioDepositStatus } from '@/lib/dsociopay';
 
 /**
  * POST /api/wallet/deposit/verify { checkoutId } (or { reference })
@@ -18,6 +19,21 @@ export async function POST(req: NextRequest) {
   const checkoutId = String(body.checkoutId || body.checkout_id || '').trim();
   const reference = String(body.reference || '').trim();
   if (!checkoutId && !reference) return errorResponse('Missing payment reference.', 400);
+
+  // DsocioPay has no lookup API: its signed webhook credits the deposit, so just report where it stands
+  if (!checkoutId && reference.startsWith('DSP_')) {
+    const d = await getDsocioDepositStatus(session.username, reference);
+    if (!d) return errorResponse('We could not find this payment.', 404);
+    const s = String(d.status || '').toLowerCase();
+    if (s === 'successful' || s === 'success') {
+      return successResponse(
+        { status: 'credited', amount: Number(d.amount), balanceAfter: d.balanceafter != null ? Number(d.balanceafter) : undefined, reference: d.code },
+        'Your wallet has been credited!'
+      );
+    }
+    if (s === 'pending') return successResponse({ status: 'pending', reference: d.code }, 'We are still waiting for your payment to be confirmed.');
+    return successResponse({ status: 'failed', reference: d.code }, 'This payment was not completed.');
+  }
 
   // Only the owner of the deposit can check it
   const row = await queryRow<any>(

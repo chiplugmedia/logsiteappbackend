@@ -91,7 +91,7 @@ export async function POST(req: NextRequest) {
       );
 
       // Dispatch verification email
-      await sendMail({
+      const mail = await sendMail({
         to: user.email,
         recipientName: user.firstname || user.username,
         subject: 'Verify Your Email Address - Logtek',
@@ -99,11 +99,14 @@ export async function POST(req: NextRequest) {
         data: { verifyToken: verificationCode }
       });
 
-      return errorResponse('Please verify your email before logging in. A new 6-digit code has been sent.', 403, {
-        requiresVerification: true,
-        email: user.email,
-        username: user.username
-      });
+      if (!mail.success) console.error('[Login] verification email could not be sent to', user.username);
+      return errorResponse(
+        mail.success
+          ? 'Please verify your email before logging in. A new 6-digit code has been sent.'
+          : 'Please verify your email before logging in. We could not send the code just now: tap Resend on the next page.',
+        403,
+        { requiresVerification: true, email: user.email, username: user.username, codeSent: !!mail.success }
+      );
     }
 
     // 6. Reset failed attempts & record last login

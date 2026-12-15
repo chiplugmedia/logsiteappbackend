@@ -4,11 +4,13 @@ import { execute, queryRow } from '@/lib/db';
 /**
  * Reseller API keys.
  * - One key per user. Only a SHA-256 hash is stored; the full key is shown once, when it is made.
- * - Keys look like `tdv_live_<40 hex>`; the first 13 characters are kept to show which key is active.
+ * - Keys look like `ltk_live_<40 hex>` (older keys: `tdv_live_`); the first 13 characters are kept to show which key is active.
  * - Requests are limited per key (in-memory, per server instance).
  */
 
-const PREFIX = 'tdv_live_';
+const PREFIX = 'ltk_live_';
+/** Keys made before the rename still work */
+const OLD_PREFIX = 'tdv_live_';
 let ensured = false;
 
 export class ApiKeyError extends Error {
@@ -172,7 +174,8 @@ export async function authenticateApiKey(req: Request, bodyKey?: string): Promis
   const key = (auth.toLowerCase().startsWith('bearer ') ? auth.slice(7) : '') || req.headers.get('x-api-key') || bodyKey || '';
   const k = key.trim();
   if (!k) throw new ApiKeyError('Missing API key. Send it as "Authorization: Bearer <key>".', 401, 'MISSING_KEY');
-  if (!k.startsWith(PREFIX) || k.length !== PREFIX.length + 40) throw new ApiKeyError('Invalid API key.', 401, 'INVALID_KEY');
+  const pre = k.startsWith(PREFIX) ? PREFIX : k.startsWith(OLD_PREFIX) ? OLD_PREFIX : '';
+  if (!pre || k.length !== pre.length + 40) throw new ApiKeyError('Invalid API key.', 401, 'INVALID_KEY');
 
   await ensureApiKeyTable();
   const row = await queryRow<any>(
