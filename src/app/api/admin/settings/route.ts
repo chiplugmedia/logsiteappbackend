@@ -1,7 +1,7 @@
 import { NextRequest } from 'next/server';
 import { query, queryRow, execute } from '@/lib/db';
 import { requireAuth, successResponse, errorResponse } from '@/lib/session';
-import { clearSiteInfoCache } from '@/lib/siteInfo';
+import { clearSiteInfoCache, telegramLink } from '@/lib/siteInfo';
 
 export async function GET() {
   try {
@@ -130,6 +130,10 @@ async function handleSave(req: NextRequest) {
       const spinWheel = body.spinWheel === 1 || body.spinWheel === true || body.spinWheel === '1' ? 1 : 0;
 
       if (!sitename) return errorResponse('Enter site name.', 400);
+      // Customer Support 1 is the Telegram support link (floating Telegram button on the site)
+      if (sitetag && !telegramLink(sitetag)) {
+        return errorResponse('Customer Support 1 must be a Telegram link, e.g. https://t.me/yoursupport or @yoursupport.', 400);
+      }
 
       const existing = await queryRow<any>('SELECT id FROM sitedetails ORDER BY id DESC LIMIT 1');
 
